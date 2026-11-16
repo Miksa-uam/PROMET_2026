@@ -107,7 +107,7 @@ import numpy as np
 import matplotlib.pyplot as plt
 import seaborn as sns
 from scipy import stats
-from scipy.stats import mannwhitneyu, chi2_contingency, fisher_exact, kruskal, norm
+from scipy.stats import mannwhitneyu, chi2_contingency, fisher_exact, kruskal, norm, ncx2, ncf, chi2, f as f_dist
 from scipy.optimize import brentq
 from statsmodels.stats.multitest import multipletests
 from statsmodels.stats.power import TTestIndPower, FTestAnovaPower, GofChisquarePower
@@ -1815,7 +1815,7 @@ def analyze_cluster_vs_population(
     print("=" * 80 + "\n")
 
     print("=" * 80)
-    print("OMNIBUS MULTI-GROUP COMPARISONS PREVIEW (Cohen's f & Cramér's V)")
+    print("OMNIBUS MULTI-GROUP COMPARISONS PREVIEW (Cohen's f & Cramér's V with 95% CIs)")
     print("=" * 80)
     omnibus_preview_cols = [
         c for c in [
@@ -1837,6 +1837,181 @@ def analyze_cluster_vs_population(
 # =============================================================================
 # MULTI-GROUP OMNIBUS STATISTICAL COMPARISONS (KRUSKAL-WALLIS & FISHER'S EXACT)
 # =============================================================================
+
+def calculate_cramers_v_ci(
+    chi2_val: float,
+    n: int,
+    k_groups: int,
+    alpha: float = 0.05,
+) -> Tuple[float, float]:
+    """
+    Computes exact 95% Confidence Interval for Cramér's V in a 2 x K contingency table
+    via non-central Chi-square distribution inversion (Smithson 2003, Steiger 2004).
+
+    Methodological Logic:
+    --------------------
+    1. In a 2 x K table, min_dim = min(2 - 1, K - 1) = 1, so degrees of freedom df = K - 1.
+    2. Under the alternative hypothesis, the Pearson Chi-square statistic follows a
+       non-central Chi-square distribution: chi2 ~ ncx2(df, lambda), where lambda = N * V^2.
+    3. The 100(1 - alpha)% CI for lambda [lambda_l, lambda_u] is obtained by inverting
+       the non-central cumulative distribution function using Brent's root-finding method:
+       - Lower bound lambda_l: ncx2.cdf(chi2_obs, df, lambda_l) = 1 - alpha / 2 (or 0 if chi2 <= crit_lower).
+       - Upper bound lambda_u: ncx2.cdf(chi2_obs, df, lambda_u) = alpha / 2.
+    4. Converted back to Cramér's V: V_l = sqrt(lambda_l / N), V_u = sqrt(lambda_u / N), capped at 1.0.
+
+    Parameters:
+    -----------
+    chi2_val : float
+        Observed Pearson Chi-squared test statistic.
+    n : int
+        Total sample size across all clusters.
+    k_groups : int
+        Number of clusters / groups (columns in 2 x K contingency table).
+    alpha : float
+        Significance level for two-sided confidence interval (default: 0.05 for 95% CI).
+
+    Returns:
+    --------
+    Tuple[float, float]:
+        (ci_lower, ci_upper) for Cramér's V.
+    """
+    if n <= 0 or chi2_val <= 0 or k_groups <= 1:
+        return 0.0, 0.0
+
+    min_dim = 1
+    df = k_groups - 1
+    v_pt = float(np.sqrt(chi2_val / (n * min_dim)))
+
+    # Lower bound: if chi2 is not significant at alpha/2, lower bound of lambda is 0
+    crit_lower = float(chi2.ppf(1.0 - alpha / 2.0, df))
+    if chi2_val <= crit_lower:
+        lambda_l = 0.0
+    else:
+        def obj_l(lam: float) -> float:
+            return float(ncx2.cdf(chi2_val, df, lam)) - (1.0 - alpha / 2.0)
+        upper_l = max(chi2_val * 3.0 + 20.0, 100.0)
+        while obj_l(upper_l) > 0 and upper_l < 100000.0:
+            upper_l *= 2.0
+        try:
+            lambda_l = float(brentq(obj_l, 0.0, upper_l))
+        except Exception:
+            lambda_l = 0.0
+
+    # Upper bound
+    def obj_u(lam: float) -> float:
+        return float(ncx2.cdf(chi2_val, df, lam)) - (alpha / 2.0)
+
+    crit_zero = float(chi2.cdf(chi2_val, df))
+    if crit_zero < alpha / 2.0:
+        lambda_u = 0.0
+    else:
+        u_max = max(chi2_val * 4.0 + 50.0, 200.0)
+        while obj_u(u_max) > 0 and u_max < 100000.0:
+            u_max *= 2.0
+        try:
+            lambda_u = float(brentq(obj_u, 0.0, u_max))
+        except Exception:
+            lambda_u = chi2_val
+
+    v_l = float(np.sqrt(max(0.0, lambda_l) / (n * min_dim)))
+    v_u = float(np.sqrt(max(0.0, lambda_u) / (n * min_dim)))
+    v_u = max(v_u, v_pt)
+    return float(min(1.0, v_l)), float(min(1.0, v_u))
+
+
+def calculate_cohens_f_ci(
+    all_vals: np.ndarray,
+    valid_groups: List[np.ndarray],
+    alpha: float = 0.05,
+) -> Tuple[float, float]:
+    """
+    Computes exact 95% Confidence Interval for Cohen's f in a one-way multi-group comparison
+    via non-central F distribution inversion (Steiger 2004, Kelley 2007).
+
+    Methodological Logic:
+    --------------------
+    1. Computes one-way ANOVA F-statistic: F_obs = (SS_between / df1) / (SS_within / df2),
+       where df1 = K - 1 and df2 = N - K.
+    2. Under the alternative hypothesis, F follows a non-central F-distribution:
+       F ~ ncf(df1, df2, lambda), where non-centrality lambda = N * f^2.
+    3. The 100(1 - alpha)% CI for lambda [lambda_l, lambda_u] is obtained by inverting
+       the non-central F CDF using Brent's root-finding method:
+       - Lower bound lambda_l: ncf.cdf(F_obs, df1, df2, lambda_l) = 1 - alpha / 2 (or 0 if F_obs <= crit_lower).
+       - Upper bound lambda_u: ncf.cdf(F_obs, df1, df2, lambda_u) = alpha / 2.
+    4. Converted back to Cohen's f: f_l = sqrt(lambda_l / N), f_u = sqrt(lambda_u / N).
+
+    Parameters:
+    -----------
+    all_vals : np.ndarray
+        Pooled 1D array of all numeric values across groups.
+    valid_groups : List[np.ndarray]
+        List of 1D arrays, each containing numeric values for one cluster.
+    alpha : float
+        Significance level for two-sided confidence interval (default: 0.05 for 95% CI).
+
+    Returns:
+    --------
+    Tuple[float, float]:
+        (ci_lower, ci_upper) for Cohen's f.
+    """
+    k = len(valid_groups)
+    n = len(all_vals)
+    df1 = k - 1
+    df2 = n - k
+    if df1 <= 0 or df2 <= 0:
+        return 0.0, 0.0
+
+    gm = float(np.mean(all_vals))
+    ss_total = float(np.sum((all_vals - gm) ** 2))
+    ss_between = float(np.sum([len(g) * (np.mean(g) - gm) ** 2 for g in valid_groups]))
+    ss_within = ss_total - ss_between
+
+    if ss_within <= 0 or ss_total <= 0:
+        return 0.0, 0.0
+
+    ms_between = ss_between / df1
+    ms_within = ss_within / df2
+    f_obs = float(ms_between / ms_within)
+
+    eta2 = ss_between / ss_total
+    f_pt = float(np.sqrt(eta2 / (1.0 - eta2))) if eta2 < 1.0 else 0.0
+
+    # Lower bound: if F is not significant at alpha/2, lower bound of lambda is 0
+    crit_lower = float(f_dist.ppf(1.0 - alpha / 2.0, df1, df2))
+    if f_obs <= crit_lower:
+        lambda_l = 0.0
+    else:
+        def obj_l(lam: float) -> float:
+            return float(ncf.cdf(f_obs, df1, df2, lam)) - (1.0 - alpha / 2.0)
+        upper_l = max(f_obs * df1 * 3.0 + 20.0, 100.0)
+        while obj_l(upper_l) > 0 and upper_l < 100000.0:
+            upper_l *= 2.0
+        try:
+            lambda_l = float(brentq(obj_l, 0.0, upper_l))
+        except Exception:
+            lambda_l = 0.0
+
+    # Upper bound
+    def obj_u(lam: float) -> float:
+        return float(ncf.cdf(f_obs, df1, df2, lam)) - (alpha / 2.0)
+
+    crit_zero = float(f_dist.cdf(f_obs, df1, df2))
+    if crit_zero < alpha / 2.0:
+        lambda_u = 0.0
+    else:
+        u_max = max(f_obs * df1 * 4.0 + 50.0, 200.0)
+        while obj_u(u_max) > 0 and u_max < 100000.0:
+            u_max *= 2.0
+        try:
+            lambda_u = float(brentq(obj_u, 0.0, u_max))
+        except Exception:
+            lambda_u = f_obs * df1
+
+    f_l = float(np.sqrt(max(0.0, lambda_l) / n))
+    f_u = float(np.sqrt(max(0.0, lambda_u) / n))
+    f_u = max(f_u, f_pt)
+    return float(f_l), float(f_u)
+
 
 def compare_clusters_multigroup(
     cluster_df: pd.DataFrame,
@@ -1975,7 +2150,7 @@ def compare_clusters_multigroup(
             try:
                 all_vals = np.concatenate(valid_groups)
                 if np.all(all_vals == all_vals[0]):
-                    p_val, test_used, effect_size_str = 1.0, "no_variation", "f = 0.00"
+                    p_val, test_used, effect_size_str = 1.0, "no_variation", "f = 0.00 [0.00, 0.00]"
                 else:
                     _, p_val = kruskal(*valid_groups)
                     test_used = "kruskal_wallis"
@@ -1986,7 +2161,8 @@ def compare_clusters_multigroup(
                     ss_between = np.sum([len(g) * (np.mean(g) - gm) ** 2 for g in valid_groups])
                     eta2 = ss_between / ss_total if ss_total > 0 else 0.0
                     cohen_f = float(np.sqrt(eta2 / (1.0 - eta2))) if (eta2 < 1.0 and ss_total > 0) else 0.0
-                    effect_size_str = f"f = {cohen_f:.2f}"
+                    f_l, f_u = calculate_cohens_f_ci(all_vals, valid_groups, alpha=0.05)
+                    effect_size_str = f"f = {cohen_f:.2f} [{f_l:.2f}, {f_u:.2f}]"
             except Exception:
                 p_val, test_used, effect_size_str = np.nan, "error", "N/A"
         else:
@@ -1998,14 +2174,15 @@ def compare_clusters_multigroup(
                     contingency.append([pos, neg])
                 cont_mat = np.array(contingency)
                 if np.any(cont_mat.sum(axis=0) == 0):
-                    p_val, test_used, effect_size_str = 1.0, "no_variation", "V = 0.00"
+                    p_val, test_used, effect_size_str = 1.0, "no_variation", "V = 0.00 [0.00, 0.00]"
                 elif cont_mat.shape == (2, 2):
                     try:
                         chi2, p_val, dof, exp = chi2_contingency(cont_mat)
                         N_mat = cont_mat.sum()
                         min_dim = min(cont_mat.shape[0] - 1, cont_mat.shape[1] - 1)
                         cramers_v = float(np.sqrt(chi2 / (N_mat * min_dim))) if N_mat > 0 and min_dim > 0 else 0.0
-                        effect_size_str = f"V = {cramers_v:.2f}"
+                        v_l, v_u = calculate_cramers_v_ci(chi2, N_mat, len(valid_groups), alpha=0.05)
+                        effect_size_str = f"V = {cramers_v:.2f} [{v_l:.2f}, {v_u:.2f}]"
                         if exp.min() < 5:
                             _, p_val = fisher_exact(cont_mat)
                             test_used = "fisher_exact"
@@ -2021,7 +2198,8 @@ def compare_clusters_multigroup(
                     N_mat = cont_mat.sum()
                     min_dim = min(cont_mat.shape[0] - 1, cont_mat.shape[1] - 1)
                     cramers_v = float(np.sqrt(chi2 / (N_mat * min_dim))) if N_mat > 0 and min_dim > 0 else 0.0
-                    effect_size_str = f"V = {cramers_v:.2f}"
+                    v_l, v_u = calculate_cramers_v_ci(chi2, N_mat, len(valid_groups), alpha=0.05)
+                    effect_size_str = f"V = {cramers_v:.2f} [{v_l:.2f}, {v_u:.2f}]"
             except Exception:
                 p_val, test_used, effect_size_str = np.nan, "error", "N/A"
 
