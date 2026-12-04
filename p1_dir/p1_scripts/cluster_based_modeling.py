@@ -235,6 +235,151 @@ def get_cluster_color(cluster_id: Union[int, str], cluster_config: Optional[Dict
         return "#7f7f7f"
 
 
+def _compute_30day_ticks(max_day: float, step: int = 30) -> np.ndarray:
+    """
+    Computes standardized 30-day (monthly) x-axis tick positions starting at Day 0.
+
+    Scientific & Visual Rationale:
+    ------------------------------
+    Clinical follow-up horizons (60, 90, 180, 365 days) correspond to monthly intervals.
+    Using 30-day grid steps instead of matplotlib's default 25-day steps ensures that
+    trajectory plots, survival curves, and monthly 'numbers in observation' tables align
+    cleanly on clinically interpretable month boundaries (0, 30, 60, 90, 120, 150, 180).
+
+    Parameters:
+    -----------
+    max_day : float
+        Maximum observed or cutoff day on the x-axis.
+    step : int
+        Tick interval in days (default: 30).
+
+    Returns:
+    --------
+    np.ndarray:
+        Integer array of tick locations in days (e.g., [0, 30, 60, 90, 120, 150, 180]).
+    """
+    if pd.isna(max_day) or max_day <= 0:
+        return np.array([0], dtype=int)
+
+    # Snap upward to the next 30-day boundary if within half a step of it
+    # (e.g., max observed day = 178 under a 180-day cutoff still displays the 180 tick),
+    # otherwise floor to the nearest 30-day multiple (e.g., 365 -> 360).
+    remainder = float(max_day) % step
+    if remainder == 0:
+        upper = int(max_day)
+    elif remainder >= (step / 2.0):
+        upper = int(np.ceil(float(max_day) / step) * step)
+    else:
+        upper = int(np.floor(float(max_day) / step) * step)
+
+    upper = max(upper, step)
+    return np.arange(0, upper + 1, step, dtype=int)
+
+
+def compute_patients_in_observation_table(
+    df_model: pd.DataFrame,
+    timepoints: Union[List[int], np.ndarray],
+    cluster_col: str = "cluster_id",
+    patient_id_col: str = "medical_record_id",
+    days_col: str = "days_from_baseline",
+    cluster_config: Optional[Dict[str, Any]] = None,
+    include_overall: bool = True,
+) -> pd.DataFrame:
+    """
+    Computes the number and percentage of patients remaining in observation at each
+    specified follow-up day, overall and stratified by cluster.
+
+    Methodological Definition:
+    --------------------------
+    A patient (identified by patient_id_col) is counted as 'in observation' at day t if
+    their maximum observed follow-up duration in df_model is >= t. At Day 0, all included
+    patients are in observation (100%). This functions analogously to a Kaplan-Meier
+    'number at risk' table and transparently documents differential attrition and sparse
+    late-window data support across behavioral clusters.
+
+    Parameters:
+    -----------
+    df_model : pd.DataFrame
+        Longitudinal dataset used to fit the mixed-effects model.
+    timepoints : Union[List[int], np.ndarray]
+        Follow-up day landmarks at which to evaluate observation counts (e.g., 0, 30, ..., 180).
+    cluster_col : str
+        Column name containing cluster IDs (default: 'cluster_id').
+    patient_id_col : str
+        Column name identifying unique patient records (default: 'medical_record_id').
+    days_col : str
+        Column name containing days from baseline (default: 'days_from_baseline').
+    cluster_config : Optional[Dict[str, Any]]
+        Cluster labels and hex colors configuration dictionary.
+    include_overall : bool
+        If True, includes an 'Overall' cohort summary row at the top of the table.
+
+    Returns:
+    --------
+    pd.DataFrame:
+        Table with columns ['group_id', 'group_label', 'color', 'Day 0', 'Day 30', ...].
+    """
+    # 1. Verify required dataframe columns before processing
+    required_cols = [patient_id_col, cluster_col, days_col]
+    missing_cols = [c for c in required_cols if c not in df_model.columns]
+    if missing_cols:
+        raise ValueError(
+            f"Missing required columns in df_model for observation table: {missing_cols}"
+        )
+
+    # 2. Compute maximum observed follow-up day per patient/record
+    pt_max_df = (
+        df_model.groupby([patient_id_col, cluster_col], observed=True)[days_col]
+        .max()
+        .reset_index()
+    )
+
+    timepoints_int = [int(t) for t in timepoints]
+    rows = []
+
+    # 3. Overall population row
+    if include_overall:
+        n_total = len(pt_max_df)
+        overall_row: Dict[str, Any] = {
+            "group_id": "overall",
+            "group_label": "Overall",
+            "color": "#333333",
+        }
+        for t in timepoints_int:
+            n_obs = int((pt_max_df[days_col] >= t).sum())
+            pct_obs = (n_obs / n_total * 100.0) if n_total > 0 else 0.0
+            overall_row[f"Day {t}"] = f"{n_obs} ({pct_obs:.0f}%)"
+        rows.append(overall_row)
+
+    # 4. Per-cluster rows
+    clusters = sorted(pt_max_df[cluster_col].unique())
+    for cid in clusters:
+        c_sub = pt_max_df[pt_max_df[cluster_col] == cid]
+        n_c = len(c_sub)
+        c_row: Dict[str, Any] = {
+            "group_id": cid,
+            "group_label": get_cluster_label(cid, cluster_config),
+            "color": get_cluster_color(cid, cluster_config),
+        }
+        for t in timepoints_int:
+            n_obs = int((c_sub[days_col] >= t).sum())
+            pct_obs = (n_obs / n_c * 100.0) if n_c > 0 else 0.0
+            c_row[f"Day {t}"] = f"{n_obs} ({pct_obs:.0f}%)"
+        rows.append(c_row)
+
+    obs_table_df = pd.DataFrame(rows)
+
+    # 5. Print diagnostic table to console
+    print("\n" + "-" * 80)
+    print("PATIENTS IN OBSERVATION BY FOLLOW-UP MONTH, n (%)")
+    print("-" * 80)
+    disp_cols = ["group_label"] + [f"Day {t}" for t in timepoints_int]
+    print(obs_table_df[disp_cols].rename(columns={"group_label": "Group"}).to_string(index=False))
+    print("-" * 80)
+
+    return obs_table_df
+
+
 # =============================================================================
 # DATA LOADING & PREPARATION FUNCTIONS
 # =============================================================================
@@ -726,6 +871,13 @@ def plot_cluster_spaghetti(
     overlay_ax.set_ylabel(ylabel, fontsize=10)
     overlay_ax.legend(loc="upper right", fontsize=8)
     overlay_ax.grid(True, linestyle="--", alpha=0.5)
+
+    # Apply standardized 30-day (monthly) x-axis grid steps across all panels
+    day_ticks = _compute_30day_ticks(float(trajectory_df["days_from_baseline"].max()), step=30)
+    x_pad = max(3.0, float(day_ticks[-1]) * 0.03)
+    for ax_panel in axes_flat[: len(clusters) + 2]:
+        ax_panel.set_xticks(day_ticks)
+        ax_panel.set_xlim(-x_pad, float(day_ticks[-1]) + x_pad)
 
     # Hide any unused subplots
     for i in range(len(clusters) + 2, len(axes_flat)):
@@ -1250,6 +1402,7 @@ def plot_lmm_predicted_trajectories(
     show_ci: bool = True,
     use_pct: Optional[bool] = None,
     patient_id_col: str = "medical_record_id",
+    show_n_in_observation: bool = True,
 ) -> plt.Figure:
     """
     Renders model-predicted mean weight loss trajectories per cluster over a standardized time grid.
@@ -1262,6 +1415,12 @@ def plot_lmm_predicted_trajectories(
     Confidence Bands:
     -----------------
     Shaded 95% confidence bands (+/- 1.96 * SE) illustrate pointwise estimation precision when show_ci=True.
+
+    Numbers in Observation Table:
+    -----------------------------
+    When show_n_in_observation=True, a Kaplan-Meier-style table is rendered directly beneath
+    the trajectory plot, aligned to 30-day (monthly) x-axis grid steps, reporting n (%) of
+    patients remaining in observation (max observed follow-up >= day t) overall and per cluster.
 
     Statistical Significance Annotation:
     -----------------------------------
@@ -1283,7 +1442,8 @@ def plot_lmm_predicted_trajectories(
     title_suffix : str
         Additional title suffix.
     figsize : Tuple[int, int]
-        Figure size dimensions.
+        Figure size dimensions for the main trajectory panel. When show_n_in_observation=True,
+        figure height is expanded automatically to accommodate the table rows below.
     stats_summary : Optional[Dict[str, Any]]
         Pre-computed trajectory statistical analysis (from analyze_trajectory_mixed_model).
         If None and annotate_statistics is True, computed automatically.
@@ -1303,6 +1463,8 @@ def plot_lmm_predicted_trajectories(
         If None, automatically inferred from model dependent variable.
     patient_id_col : str
         Patient ID column name (default: 'medical_record_id').
+    show_n_in_observation : bool
+        Whether to render the monthly n (%) in-observation table underneath the trajectory plot (default: True).
 
     Returns:
     --------
@@ -1314,9 +1476,13 @@ def plot_lmm_predicted_trajectories(
 
     cluster_config = load_cluster_config(cluster_config_path)
     clusters = sorted(df_model["cluster_id"].unique())
+    max_obs_day = float(df_model["days_from_baseline"].max())
+    day_ticks = _compute_30day_ticks(max_obs_day, step=30)
+    x_pad = max(3.0, float(day_ticks[-1]) * 0.03)
+
     time_grid = np.linspace(
         df_model["days_from_baseline"].min(),
-        df_model["days_from_baseline"].max(),
+        max_obs_day,
         200,
     )
 
@@ -1348,7 +1514,32 @@ def plot_lmm_predicted_trajectories(
         except Exception:
             cov_fe = None
 
-    fig, ax = plt.subplots(figsize=figsize)
+    # Prepare monthly 'patients in observation' table and figure layout
+    obs_table_df = None
+    ax_tbl = None
+    if show_n_in_observation:
+        obs_table_df = compute_patients_in_observation_table(
+            df_model=df_model,
+            timepoints=day_ticks,
+            cluster_col="cluster_id",
+            patient_id_col=patient_id_col,
+            days_col="days_from_baseline",
+            cluster_config=cluster_config,
+            include_overall=True,
+        )
+        n_tbl_rows = len(obs_table_df)
+        fig_w, fig_h = figsize
+        # Allocate proportional vertical height below the main axes so curves are not compressed
+        tbl_height_in = 0.55 + 0.34 * n_tbl_rows
+        fig, (ax, ax_tbl) = plt.subplots(
+            2,
+            1,
+            figsize=(fig_w, fig_h + tbl_height_in),
+            sharex=True,
+            gridspec_kw={"height_ratios": [fig_h, tbl_height_in], "hspace": 0.24},
+        )
+    else:
+        fig, ax = plt.subplots(figsize=figsize)
 
     for cid in clusters:
         pred_df = pd.DataFrame({
@@ -1494,6 +1685,9 @@ def plot_lmm_predicted_trajectories(
     ax.set_title(full_title, fontsize=13, fontweight="bold", pad=12)
     ax.set_xlabel("Follow-up length (days)", fontsize=12)
     ax.set_ylabel(ylabel, fontsize=12)
+    ax.set_xticks(day_ticks)
+    ax.set_xlim(-x_pad, float(day_ticks[-1]) + x_pad)
+    ax.tick_params(axis="x", labelbottom=True)
     ax.legend(title="Clusters vs. rest-of-cohort", loc=legend_loc, fontsize=10)
     ax.grid(True, linestyle="--", alpha=0.6)
 
@@ -1510,7 +1704,80 @@ def plot_lmm_predicted_trajectories(
         bbox=dict(boxstyle="round,pad=0.35", facecolor="#ffffff", edgecolor="#cccccc", alpha=0.90),
     )
 
-    plt.tight_layout()
+    # Render aligned monthly 'Patients in observation, n (%)' table directly beneath trajectory plot
+    if show_n_in_observation and ax_tbl is not None and obs_table_df is not None:
+        n_rows = len(obs_table_df)
+        ax_tbl.set_xlim(-x_pad, float(day_ticks[-1]) + x_pad)
+        # Inverted y-axis: header at y = -0.85, Overall at y = 0, Cluster 1..K at y = 1..K
+        ax_tbl.set_ylim(n_rows - 0.35, -1.25)
+
+        # Hide all spines, ticks, and gridlines in the table panel
+        for spine in ax_tbl.spines.values():
+            spine.set_visible(False)
+        ax_tbl.tick_params(left=False, bottom=False, labelleft=False, labelbottom=False)
+        ax_tbl.grid(False)
+        ax_tbl.set_facecolor("none")
+
+        # Adjust cell font size if many monthly columns (e.g., 365-day horizon)
+        cell_fontsize = 8.0 if len(day_ticks) > 8 else 9.5
+        label_fontsize = 9.0 if len(day_ticks) > 8 else 9.8
+
+        # Table header aligned with the left margin of the row labels
+        ax_tbl.text(
+            -0.015,
+            -0.85,
+            "In observation, n (%)",
+            transform=ax_tbl.get_yaxis_transform(),
+            ha="right",
+            va="center",
+            fontsize=label_fontsize,
+            fontweight="bold",
+            color="#222222",
+        )
+
+        # Subtle top rule separating table header from rows
+        ax_tbl.axhline(-0.48, color="#bbbbbb", linewidth=0.9, linestyle="-")
+
+        for r_idx, row in obs_table_df.iterrows():
+            r_color = row["color"]
+            r_label = row["group_label"]
+            is_overall = (row["group_id"] == "overall")
+
+            # Row label in left margin, colored by cluster (dark charcoal for Overall)
+            ax_tbl.text(
+                -0.015,
+                r_idx,
+                r_label,
+                transform=ax_tbl.get_yaxis_transform(),
+                ha="right",
+                va="center",
+                fontsize=label_fontsize,
+                fontweight="bold",
+                color=r_color,
+            )
+
+            # Monthly n (%) values centered directly under each 30-day grid tick
+            for t in day_ticks:
+                col_key = f"Day {int(t)}"
+                val_str = row[col_key]
+                ax_tbl.text(
+                    float(t),
+                    r_idx,
+                    val_str,
+                    ha="center",
+                    va="center",
+                    fontsize=cell_fontsize,
+                    fontweight="bold" if is_overall else "normal",
+                    color=r_color,
+                )
+
+            # Thin horizontal divider separating Overall row from cluster rows
+            if is_overall and n_rows > 1:
+                ax_tbl.axhline(0.5, color="#dddddd", linewidth=0.8, linestyle="-")
+
+        fig.subplots_adjust(left=0.16, right=0.97, top=0.91, bottom=0.05)
+    else:
+        plt.tight_layout()
 
     dest_path = output_filepath
     if dest_path is None and output_dir is not None:
@@ -1830,6 +2097,14 @@ def plot_cluster_kaplan_meier(
     y_label = "Cumulative Probability of Achieving 10% Weight Loss (%)" if cumulative_event else "Probability of Remaining Without 10% Weight Loss"
     ax.set_ylabel(y_label, fontsize=12)
     ax.set_ylim(0, 105 if cumulative_event else 1.05)
+
+    # Apply standardized 30-day (monthly) x-axis grid steps
+    km_max_day = float(max_days) if max_days is not None else float(df_surv["duration"].max())
+    km_ticks = _compute_30day_ticks(km_max_day, step=30)
+    km_x_pad = max(3.0, float(km_ticks[-1]) * 0.03)
+    ax.set_xticks(km_ticks)
+    ax.set_xlim(-km_x_pad, float(km_ticks[-1]) + km_x_pad)
+
     ax.legend(title="Clusters", loc="lower right" if cumulative_event else "lower left", fontsize=10)
     ax.grid(True, linestyle="--", alpha=0.5)
     plt.tight_layout()
@@ -1873,6 +2148,7 @@ def run_cluster_modeling_pipeline(
     cluster_config_path: Optional[Union[str, Dict]] = None,
     save_to_db: bool = True,
     ci_bands: bool = True,
+    show_n_in_observation: bool = True,
 ) -> Dict[str, Any]:
     """
     End-to-end execution pipeline conducting:
@@ -1920,6 +2196,8 @@ def run_cluster_modeling_pipeline(
         Whether to save output tables to SQLite.
     ci_bands : bool
         Whether to render 95% confidence interval bands on LMM trajectory curves (default: True).
+    show_n_in_observation : bool
+        Whether to render the monthly n (%) in-observation table below LMM trajectory plots (default: True).
 
     Returns:
     --------
@@ -2013,6 +2291,7 @@ def run_cluster_modeling_pipeline(
         show_ci=ci_bands,
         use_pct=False,
         patient_id_col="medical_record_id",
+        show_n_in_observation=show_n_in_observation,
     )
 
     # 3b. Percentage Weight Loss (%) - Centered at Zero
@@ -2042,6 +2321,7 @@ def run_cluster_modeling_pipeline(
         show_ci=ci_bands,
         use_pct=True,
         patient_id_col="medical_record_id",
+        show_n_in_observation=show_n_in_observation,
     )
     # Save standard path for backward compatibility
     if out_dir:
@@ -2056,6 +2336,7 @@ def run_cluster_modeling_pipeline(
             show_ci=ci_bands,
             use_pct=True,
             patient_id_col="medical_record_id",
+            show_n_in_observation=show_n_in_observation,
         )
 
     # Save trajectory statistical test results to SQLite
