@@ -94,6 +94,38 @@ except ImportError:
 warnings.filterwarnings("ignore")
 plt.style.use("seaborn-v0_8-whitegrid")
 
+# Preserve editable TrueType fonts in vector exports (SVG/PDF) for composite journal figures
+plt.rcParams["svg.fonttype"] = "none"
+plt.rcParams["pdf.fonttype"] = 42
+
+
+def _save_publication_figure(
+    fig: plt.Figure,
+    dest_path: str,
+    label: str = "Figure",
+    dpi: int = 600,
+    save_svg: bool = True,
+    bbox_extra_artists: Optional[List[Any]] = None,
+) -> str:
+    """
+    Saves a matplotlib Figure as a 600 DPI PNG (opaque white background) and optionally
+    writes a lossless vector SVG alongside it for composite journal figure assembly.
+    """
+    resolved = _resolve_path(dest_path)
+    os.makedirs(os.path.dirname(os.path.abspath(resolved)), exist_ok=True)
+    save_kwargs: Dict[str, Any] = {"bbox_inches": "tight", "facecolor": "white"}
+    if bbox_extra_artists is not None:
+        save_kwargs["bbox_extra_artists"] = bbox_extra_artists
+
+    fig.savefig(resolved, dpi=dpi, **save_kwargs)
+    if save_svg and not resolved.lower().endswith(".svg"):
+        svg_path = os.path.splitext(resolved)[0] + ".svg"
+        fig.savefig(svg_path, format="svg", **save_kwargs)
+        print(f"  [OK] Saved {label} ({dpi} DPI + SVG): '{resolved}'")
+    else:
+        print(f"  [OK] Saved {label} ({dpi} DPI): '{resolved}'")
+    return resolved
+
 
 # =============================================================================
 # DEFAULT COLOR PALETTE & CONFIGURATION HELPERS
@@ -440,7 +472,10 @@ def plot_cluster_pcoa(
     output_filepath: Optional[str] = None,
     cluster_config_path: Optional[Union[str, Dict]] = None,
     title_suffix: str = "",
-    figsize: Tuple[int, int] = (10, 8),) -> plt.Figure:
+    figsize: Tuple[int, int] = (10, 8),
+    dpi: int = 600,
+    save_svg: bool = True,
+) -> plt.Figure:
     """
     Renders publication-ready 2D or 3D PCoA (Metric MDS) scatter plot colored by cluster.
     Automatically switches between 2D and 3D visualization based on the shape of coords.
@@ -602,11 +637,15 @@ def plot_cluster_pcoa(
         plt.tight_layout()
 
     if output_filepath is not None:
-        dest_path = _resolve_path(output_filepath)
-        os.makedirs(os.path.dirname(os.path.abspath(dest_path)), exist_ok=True)
         extra_artists = [ax.zaxis.label, leg] if (is_3d and leg is not None) else None
-        fig.savefig(dest_path, dpi=300, bbox_inches="tight", bbox_extra_artists=extra_artists)
-        print(f"  [OK] Saved {'3D' if is_3d else '2D'} PCoA Ordination Figure: '{dest_path}'")
+        _save_publication_figure(
+            fig=fig,
+            dest_path=output_filepath,
+            label=f"{'3D' if is_3d else '2D'} PCoA Ordination Figure",
+            dpi=dpi,
+            save_svg=save_svg,
+            bbox_extra_artists=extra_artists,
+        )
 
     return fig
 
@@ -674,7 +713,10 @@ def plot_cluster_manifold(
     output_filepath: Optional[str] = None,
     cluster_config_path: Optional[Union[str, Dict]] = None,
     title_suffix: str = "",
-    figsize: Tuple[int, int] = (10, 8),) -> plt.Figure:
+    figsize: Tuple[int, int] = (10, 8),
+    dpi: int = 600,
+    save_svg: bool = True,
+) -> plt.Figure:
     """
     Renders publication-ready 2D or 3D non-linear manifold (UMAP / t-SNE) scatter plot.
     Automatically switches between 2D and 3D visualization based on the shape of coords.
@@ -824,11 +866,15 @@ def plot_cluster_manifold(
         plt.tight_layout()
 
     if output_filepath is not None:
-        dest_path = _resolve_path(output_filepath)
-        os.makedirs(os.path.dirname(os.path.abspath(dest_path)), exist_ok=True)
         extra_artists = [ax.zaxis.label, leg] if (is_3d and leg is not None) else None
-        fig.savefig(dest_path, dpi=300, bbox_inches="tight", bbox_extra_artists=extra_artists)
-        print(f"  [OK] Saved {'3D' if is_3d else '2D'} {method_name} Manifold Figure: '{dest_path}'")
+        _save_publication_figure(
+            fig=fig,
+            dest_path=output_filepath,
+            label=f"{'3D' if is_3d else '2D'} {method_name} Manifold Figure",
+            dpi=dpi,
+            save_svg=save_svg,
+            bbox_extra_artists=extra_artists,
+        )
 
     return fig
 
@@ -851,7 +897,10 @@ def run_cluster_projection_pipeline(
     db_table_name: Optional[str] = None,
     cluster_config_path: Optional[Union[str, Dict]] = None,
     generate_pcoa: bool = True,
-    generate_umap: bool = True,) -> Tuple[pd.DataFrame, Dict[str, plt.Figure]]:
+    generate_umap: bool = True,
+    dpi: int = 600,
+    save_svg: bool = True,
+) -> Tuple[pd.DataFrame, Dict[str, plt.Figure]]:
     """
     End-to-end execution pipeline conducting 2D & 3D geometric ordination and manifold projections:
     1. Loads hybrid distance matrix and aligned cluster assignments.
@@ -946,6 +995,8 @@ def run_cluster_projection_pipeline(
             output_filepath=fig_pcoa_2d_path,
             cluster_config_path=cluster_config_path,
             title_suffix=f"({prefix.upper()})",
+            dpi=dpi,
+            save_svg=save_svg,
         )
         figures["pcoa_2d"] = fig_pcoa_2d
         figures["pcoa"] = fig_pcoa_2d  # backward compatibility alias
@@ -962,19 +1013,29 @@ def run_cluster_projection_pipeline(
             output_filepath=fig_pcoa_3d_path,
             cluster_config_path=cluster_config_path,
             title_suffix=f"({prefix.upper()})",
+            dpi=dpi,
+            save_svg=save_svg,
         )
         figures["pcoa_3d"] = fig_pcoa_3d
 
         # Save duplicate alias with '2d_pca' / '3d_pca' naming to satisfy both conventions
         if out_dir:
-            fig_pcoa_2d.savefig(os.path.join(out_dir, f"2d_pca_{prefix}.png"), dpi=300, bbox_inches="tight")
+            _save_publication_figure(
+                fig=fig_pcoa_2d,
+                dest_path=os.path.join(out_dir, f"2d_pca_{prefix}.png"),
+                label="2D PCA Alias Figure",
+                dpi=dpi,
+                save_svg=save_svg,
+            )
             fig_pcoa_3d_extra = [fig_pcoa_3d.axes[0].zaxis.label]
             if fig_pcoa_3d.axes[0].get_legend():
                 fig_pcoa_3d_extra.append(fig_pcoa_3d.axes[0].get_legend())
-            fig_pcoa_3d.savefig(
-                os.path.join(out_dir, f"3d_pca_{prefix}.png"),
-                dpi=300,
-                bbox_inches="tight",
+            _save_publication_figure(
+                fig=fig_pcoa_3d,
+                dest_path=os.path.join(out_dir, f"3d_pca_{prefix}.png"),
+                label="3D PCA Alias Figure",
+                dpi=dpi,
+                save_svg=save_svg,
                 bbox_extra_artists=fig_pcoa_3d_extra,
             )
 
@@ -1000,6 +1061,8 @@ def run_cluster_projection_pipeline(
             output_filepath=fig_manifold_2d_path,
             cluster_config_path=cluster_config_path,
             title_suffix=f"({prefix.upper()})",
+            dpi=dpi,
+            save_svg=save_svg,
         )
         figures["manifold_2d"] = fig_manifold_2d
         figures["umap_2d"] = fig_manifold_2d
@@ -1023,6 +1086,8 @@ def run_cluster_projection_pipeline(
             output_filepath=fig_manifold_3d_path,
             cluster_config_path=cluster_config_path,
             title_suffix=f"({prefix.upper()})",
+            dpi=dpi,
+            save_svg=save_svg,
         )
         figures["manifold_3d"] = fig_manifold_3d
         figures["umap_3d"] = fig_manifold_3d

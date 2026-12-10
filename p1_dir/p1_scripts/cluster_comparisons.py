@@ -117,12 +117,67 @@ from matplotlib.colors import LinearSegmentedColormap
 # Suppress minor visualization warnings
 warnings.filterwarnings("ignore", category=UserWarning)
 
+# Preserve editable TrueType fonts in vector exports (SVG/PDF) for composite journal figures
+plt.rcParams["svg.fonttype"] = "none"
+plt.rcParams["pdf.fonttype"] = 42
+
 # Ensure UTF-8 console output on Windows
 if hasattr(sys.stdout, "reconfigure"):
     try:
         sys.stdout.reconfigure(encoding="utf-8")
     except Exception:
         pass
+
+
+def _save_publication_figure(
+    out_path: str,
+    label: str = "Figure",
+    dpi: int = 600,
+    save_svg: bool = True,
+) -> str:
+    """
+    Saves the active matplotlib figure as a 600 DPI PNG (opaque white background) and
+    optionally writes a lossless vector SVG copy alongside it, using a Windows-safe
+    atomic-replace fallback if the target file handle is temporarily locked.
+    """
+    import tempfile
+    import time
+
+    resolved = os.path.normpath(out_path)
+    parent = os.path.dirname(os.path.abspath(resolved))
+    os.makedirs(parent, exist_ok=True)
+
+    def _safe_write(target: str, **kwargs: Any) -> None:
+        try:
+            plt.savefig(target, **kwargs)
+        except OSError:
+            ext = os.path.splitext(target)[1] or ".png"
+            with tempfile.NamedTemporaryFile(dir=parent, suffix=ext, delete=False) as tmp:
+                tmp_path = tmp.name
+            plt.savefig(tmp_path, **kwargs)
+            for _ in range(5):
+                try:
+                    os.replace(tmp_path, target)
+                    break
+                except OSError:
+                    time.sleep(0.5)
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+
+    _safe_write(resolved, dpi=dpi, bbox_inches="tight", facecolor="white")
+    if save_svg and not resolved.lower().endswith(".svg"):
+        # Re-assert editable TrueType font mode in case plt.style.use() reset rcParams
+        plt.rcParams["svg.fonttype"] = "none"
+        plt.rcParams["pdf.fonttype"] = 42
+        svg_path = os.path.splitext(resolved)[0] + ".svg"
+        _safe_write(svg_path, format="svg", bbox_inches="tight", facecolor="white")
+        print(f"  ✓ Saved {label} ({dpi} DPI + SVG): '{resolved}'")
+    else:
+        print(f"  ✓ Saved {label} ({dpi} DPI): '{resolved}'")
+    return resolved
 
 
 # =============================================================================
@@ -2256,7 +2311,10 @@ def cluster_continuous_distributions(
     title: Optional[str] = None,
     ylabel: Optional[str] = None,
     xlabel: Optional[str] = None,
-    variable_configs: Optional[Dict[str, Dict[str, Any]]] = None,) -> None:
+    variable_configs: Optional[Dict[str, Dict[str, Any]]] = None,
+    dpi: int = 600,
+    save_svg: bool = True,
+) -> None:
     """
     Generates horizontal/split violin plots for continuous variables comparing each cluster to the entire cohort.
     """
@@ -2295,6 +2353,8 @@ def cluster_continuous_distributions(
             title=v_title,
             ylabel=v_ylabel,
             xlabel=v_xlabel,
+            dpi=dpi,
+            save_svg=save_svg,
         )
 
 
@@ -2310,7 +2370,10 @@ def _plot_single_violin(
     alpha: float,
     title: Optional[str] = None,
     ylabel: Optional[str] = None,
-    xlabel: Optional[str] = None,) -> None:
+    xlabel: Optional[str] = None,
+    dpi: int = 600,
+    save_svg: bool = True,
+) -> None:
     """Internal renderer for a single multi-cluster split violin figure."""
     plt.style.use("seaborn-v0_8-whitegrid")
     clusters = sorted([c for c in cluster_df[cluster_col].unique() if c != -1])
@@ -2451,9 +2514,8 @@ def _plot_single_violin(
 
     fig.suptitle(plot_title, fontsize=19, weight="bold", y=0.96)
     out_file = os.path.join(output_dir, f"{variable}_violin.png")
-    plt.savefig(out_file, dpi=300, bbox_inches="tight")
+    _save_publication_figure(out_file, label="Violin Plot", dpi=dpi, save_svg=save_svg)
     plt.close()
-    print(f"  ✓ Saved: '{out_file}'")
 
 
 # =============================================================================
@@ -2474,7 +2536,10 @@ def cluster_categorical_distributions(
     ylabel: Optional[str] = None,
     xlabel: Optional[str] = None,
     legend_labels: Optional[Dict[str, str]] = None,
-    variable_configs: Optional[Dict[str, Dict[str, Any]]] = None,) -> None:
+    variable_configs: Optional[Dict[str, Dict[str, Any]]] = None,
+    dpi: int = 600,
+    save_svg: bool = True,
+) -> None:
     """
     Generates 100% stacked bar charts for binary/categorical variables comparing clusters to the cohort.
     """
@@ -2515,6 +2580,8 @@ def cluster_categorical_distributions(
             ylabel=v_ylabel,
             xlabel=v_xlabel,
             legend_labels=v_legend,
+            dpi=dpi,
+            save_svg=save_svg,
         )
 
 
@@ -2531,7 +2598,10 @@ def _plot_single_stacked_bar(
     title: Optional[str] = None,
     ylabel: Optional[str] = None,
     xlabel: Optional[str] = None,
-    legend_labels: Optional[Dict[str, str]] = None,) -> None:
+    legend_labels: Optional[Dict[str, str]] = None,
+    dpi: int = 600,
+    save_svg: bool = True,
+) -> None:
     """Internal renderer for a single stacked bar figure."""
     plt.style.use("seaborn-v0_8-whitegrid")
     clusters = sorted([c for c in cluster_df[cluster_col].unique() if c != -1])
@@ -2684,9 +2754,8 @@ def _plot_single_stacked_bar(
 
     fig.suptitle(plot_title, fontsize=19, weight="bold", y=0.96)
     out_file = os.path.join(output_dir, f"{variable}_stacked_bar.png")
-    plt.savefig(out_file, dpi=300, bbox_inches="tight")
+    _save_publication_figure(out_file, label="Stacked Bar Plot", dpi=dpi, save_svg=save_svg)
     plt.close()
-    print(f"  ✓ Saved: '{out_file}'")
 
 
 # =============================================================================
@@ -2717,7 +2786,10 @@ def plot_cluster_lollipop(
     results_df: Optional[pd.DataFrame] = None,
     use_absolute_magnitude: Optional[bool] = None,
     effects_cont: Optional[pd.DataFrame] = None,
-    effects_cat: Optional[pd.DataFrame] = None,) -> None:
+    effects_cat: Optional[pd.DataFrame] = None,
+    dpi: int = 600,
+    save_svg: bool = True,
+) -> None:
     """
     Generates a unified publication-ready multi-variable lollipop/forest plot comparing each cluster
     to the remaining cohort (Rest-of-Cohort).
@@ -3094,29 +3166,8 @@ def plot_cluster_lollipop(
     )
 
     out_path = os.path.normpath(os.path.join(output_dir, output_filename))
-    try:
-        plt.savefig(out_path, dpi=300, bbox_inches="tight")
-    except OSError:
-        # Fallback for Windows file handles: save via temporary file and atomic replace
-        import tempfile
-        import time
-        temp_dir = os.path.dirname(out_path)
-        with tempfile.NamedTemporaryFile(dir=temp_dir, suffix=".png", delete=False) as tmp:
-            tmp_path = tmp.name
-        plt.savefig(tmp_path, dpi=300, bbox_inches="tight")
-        for attempt in range(5):
-            try:
-                os.replace(tmp_path, out_path)
-                break
-            except OSError:
-                time.sleep(0.5)
-        if os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
+    _save_publication_figure(out_path, label="Lollipop Plot", dpi=dpi, save_svg=save_svg)
     plt.close()
-    print(f"  ✓ Saved: '{out_path}'")
 
 
 # Modern semantic alias: plot_cluster_forest_vs_rest
@@ -3137,7 +3188,10 @@ def plot_cluster_heatmap(
     alpha: float = 0.05,
     title: Optional[str] = None,
     ylabel: Optional[str] = None,
-    xlabel: Optional[str] = None,) -> None:
+    xlabel: Optional[str] = None,
+    dpi: int = 600,
+    save_svg: bool = True,
+) -> None:
     """
     Generates a multi-column publication heatmap of attribute prevalence and 1-10 Likert scores across clusters,
     featuring a population reference column and cluster-specific gradient color scales.
@@ -3317,29 +3371,8 @@ def plot_cluster_heatmap(
     fig.suptitle(plot_title, fontsize=18, weight="bold", y=0.98)
 
     out_path = os.path.normpath(os.path.join(output_dir, output_filename))
-    try:
-        plt.savefig(out_path, dpi=300, bbox_inches="tight")
-    except OSError:
-        # Fallback for Windows file handles: save via temporary file and atomic replace
-        import tempfile
-        import time
-        temp_dir = os.path.dirname(out_path)
-        with tempfile.NamedTemporaryFile(dir=temp_dir, suffix=".png", delete=False) as tmp:
-            tmp_path = tmp.name
-        plt.savefig(tmp_path, dpi=300, bbox_inches="tight")
-        for attempt in range(5):
-            try:
-                os.replace(tmp_path, out_path)
-                break
-            except OSError:
-                time.sleep(0.5)
-        if os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
+    _save_publication_figure(out_path, label="Prevalence Heatmap", dpi=dpi, save_svg=save_svg)
     plt.close()
-    print(f"  ✓ Saved: '{out_path}'")
 
 
 # =============================================================================
@@ -3358,7 +3391,10 @@ def plot_cluster_forest(
     title_rd: Optional[str] = None,
     ylabel: Optional[str] = None,
     xlabel_rr: Optional[str] = None,
-    xlabel_rd: Optional[str] = None,) -> None:
+    xlabel_rd: Optional[str] = None,
+    dpi: int = 600,
+    save_svg: bool = True,
+) -> None:
     """
     Generates forest plots for Risk Ratios (RR) and/or Risk Differences (RD)
     comparing each cluster against the entire cohort for a binary outcome.
@@ -3385,6 +3421,8 @@ def plot_cluster_forest(
             cluster_config=cluster_config,
             title=title_rr,
             xlabel=xlabel_rr,
+            dpi=dpi,
+            save_svg=save_svg,
         )
 
     if effect_type in ["RD", "both"]:
@@ -3397,6 +3435,8 @@ def plot_cluster_forest(
             cluster_config=cluster_config,
             title=title_rd,
             xlabel=xlabel_rd,
+            dpi=dpi,
+            save_svg=save_svg,
         )
 
 
@@ -3408,7 +3448,10 @@ def _plot_single_forest(
     name_map: Dict[str, str],
     cluster_config: Dict[str, Any],
     title: Optional[str] = None,
-    xlabel: Optional[str] = None,) -> None:
+    xlabel: Optional[str] = None,
+    dpi: int = 600,
+    save_svg: bool = True,
+) -> None:
     """Internal renderer for a single forest plot."""
     plt.style.use("seaborn-v0_8-whitegrid")
     sort_col = "risk_ratio" if plot_type == "RR" else "risk_difference"
@@ -3482,9 +3525,8 @@ def _plot_single_forest(
 
     suffix = "rr" if plot_type == "RR" else "rd"
     out_file = os.path.join(output_dir, f"{outcome_variable}_forest_{suffix}.png")
-    plt.savefig(out_file, dpi=300, bbox_inches="tight")
+    _save_publication_figure(out_file, label="Forest Plot", dpi=dpi, save_svg=save_svg)
     plt.close()
-    print(f"  ✓ Saved: '{out_file}'")
 
 
 # =============================================================================
@@ -3495,7 +3537,10 @@ def plot_cluster_summary_grid(
     cluster_df: pd.DataFrame,
     output_filepath: str,
     cluster_col: str = "cluster_id",
-    cluster_config_path: Optional[Union[str, Dict]] = None,) -> None:
+    cluster_config_path: Optional[Union[str, Dict]] = None,
+    dpi: int = 600,
+    save_svg: bool = True,
+) -> None:
     """
     Creates a publication-grade 3x2 clinical summary grid comparing core clinical domains:
     Panel A: Cluster size distribution (Bar chart)
@@ -3577,10 +3622,8 @@ def plot_cluster_summary_grid(
     fig.suptitle("Clinical Phenotype Summary Across Clusters", fontsize=19, weight="bold", y=0.99)
     plt.tight_layout()
     out_file = _resolve_path(output_filepath)
-    os.makedirs(os.path.dirname(os.path.abspath(out_file)), exist_ok=True)
-    plt.savefig(out_file, dpi=300, bbox_inches="tight")
+    _save_publication_figure(out_file, label="Clinical Summary Figure", dpi=dpi, save_svg=save_svg)
     plt.close()
-    print(f"  ✓ Saved Clinical Summary Figure: '{out_file}'")
 
 
 # =============================================================================
@@ -3609,7 +3652,10 @@ def run_cluster_comparison_pipeline(
     generate_plots: bool = True,
     generate_full_figure_suite: bool = True,
     lollipop_continuous_vars: Optional[List[str]] = None,
-    lollipop_categorical_vars: Optional[List[str]] = None,) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    lollipop_categorical_vars: Optional[List[str]] = None,
+    dpi: int = 600,
+    save_svg: bool = True,
+) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """
     Master driver function to execute end-to-end cluster comparisons from notebook calls.
 
@@ -3746,6 +3792,8 @@ def run_cluster_comparison_pipeline(
                 output_filepath=fig_dest,
                 cluster_col="cluster_id",
                 cluster_config_path=cluster_config_path,
+                dpi=dpi,
+                save_svg=save_svg,
             )
 
         # B. Optional Full Figure Suite (Granular publication figures)
@@ -3774,6 +3822,8 @@ def run_cluster_comparison_pipeline(
                     name_map_path=name_map_path,
                     cluster_config_path=cluster_config_path,
                     alpha=alpha,
+                    dpi=dpi,
+                    save_svg=save_svg,
                 )
 
             # 2. Multi-variable Lollipop Plot (SMD & Risk Difference vs. Rest-of-Cohort)
@@ -3818,6 +3868,8 @@ def run_cluster_comparison_pipeline(
                     name_map_path=name_map_path,
                     cluster_config_path=cluster_config_path,
                     alpha=alpha,
+                    dpi=dpi,
+                    save_svg=save_svg,
                 )
 
             # 3. Categorical Stacked Bar Charts for Core Outcomes
@@ -3832,6 +3884,8 @@ def run_cluster_comparison_pipeline(
                     cluster_config_path=cluster_config_path,
                     fdr_correction=True,
                     alpha=alpha,
+                    dpi=dpi,
+                    save_svg=save_svg,
                 )
 
             # 4. Continuous Violin Plots for Core Anthropometrics & Appetite Scores
@@ -3849,6 +3903,8 @@ def run_cluster_comparison_pipeline(
                     cluster_config_path=cluster_config_path,
                     fdr_correction=True,
                     alpha=alpha,
+                    dpi=dpi,
+                    save_svg=save_svg,
                 )
 
             # 5. Forest Plots for Key Prospective Outcomes
@@ -3862,6 +3918,8 @@ def run_cluster_comparison_pipeline(
                         name_map_path=name_map_path,
                         cluster_config_path=cluster_config_path,
                         effect_type="both",
+                        dpi=dpi,
+                        save_svg=save_svg,
                     )
 
     return results_df, merged_df

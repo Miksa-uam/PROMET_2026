@@ -60,10 +60,13 @@ from typing import Dict, List, Optional, Any, Tuple, Union
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
+from matplotlib.lines import Line2D
+from matplotlib.offsetbox import AnchoredOffsetbox, DrawingArea, HPacker, TextArea, VPacker
 import seaborn as sns
 from scipy import stats
 import statsmodels.api as sm
 import statsmodels.formula.api as smf
+from statsmodels.stats.multitest import multipletests
 import patsy
 from lifelines import KaplanMeierFitter
 from lifelines.statistics import multivariate_logrank_test
@@ -71,6 +74,52 @@ from lifelines.statistics import multivariate_logrank_test
 # Suppress minor statistical and visualization convergence warnings
 warnings.filterwarnings("ignore")
 plt.style.use("seaborn-v0_8-whitegrid")
+
+# Preserve editable TrueType fonts in vector exports (SVG/PDF) for composite journal figures
+plt.rcParams["svg.fonttype"] = "none"
+plt.rcParams["pdf.fonttype"] = 42
+
+
+def _save_publication_figure(
+    fig: plt.Figure,
+    dest_path: str,
+    label: str = "Figure",
+    dpi: int = 600,
+    save_svg: bool = True,
+) -> str:
+    """
+    Saves a matplotlib Figure at publication resolution (default: 600 DPI PNG) and optionally
+    writes a lossless vector SVG copy alongside it for composite journal figure assembly.
+
+    Parameters:
+    -----------
+    fig : plt.Figure
+        Rendered matplotlib figure object.
+    dest_path : str
+        Destination file path (typically ending in '.png').
+    label : str
+        Human-readable label for console diagnostics.
+    dpi : int
+        Raster output resolution in dots per inch (default: 600).
+    save_svg : bool
+        If True, saves a sibling '.svg' vector file next to dest_path (default: True).
+
+    Returns:
+    --------
+    str:
+        Resolved absolute path to the primary saved figure.
+    """
+    resolved = _resolve_path(dest_path)
+    os.makedirs(os.path.dirname(os.path.abspath(resolved)), exist_ok=True)
+    fig.savefig(resolved, dpi=dpi, bbox_inches="tight", facecolor="white")
+
+    if save_svg and not resolved.lower().endswith(".svg"):
+        svg_path = os.path.splitext(resolved)[0] + ".svg"
+        fig.savefig(svg_path, format="svg", bbox_inches="tight", facecolor="white")
+        print(f"  ✓ Saved {label} ({dpi} DPI + SVG): '{resolved}'")
+    else:
+        print(f"  ✓ Saved {label} ({dpi} DPI): '{resolved}'")
+    return resolved
 
 
 # =============================================================================
@@ -276,12 +325,99 @@ def _compute_30day_ticks(max_day: float, step: int = 30) -> np.ndarray:
     return np.arange(0, upper + 1, step, dtype=int)
 
 
+def _apply_fdr_bh(p_values: Union[List[float], np.ndarray, pd.Series]) -> np.ndarray:
+    """
+    Applies Benjamini-Hochberg False Discovery Rate (BH-FDR) correction to a family of p-values.
+    NaN/non-finite entries are preserved in place and excluded from the adjustment family.
+
+    Parameters:
+    -----------
+    p_values : Union[List[float], np.ndarray, pd.Series]
+        Sequence of raw p-values belonging to a single hypothesis family.
+
+    Returns:
+    --------
+    np.ndarray:
+        Float array of BH-FDR adjusted p-values aligned to input positions.
+    """
+    arr = np.asarray(p_values, dtype=float)
+    adjusted = np.full(arr.shape, np.nan, dtype=float)
+    valid_mask = np.isfinite(arr)
+    n_valid = int(np.sum(valid_mask))
+    if n_valid == 0:
+        return adjusted
+    if n_valid == 1:
+        adjusted[valid_mask] = arr[valid_mask]
+        return adjusted
+    _, p_adj, _, _ = multipletests(arr[valid_mask], method="fdr_bh")
+    adjusted[valid_mask] = p_adj
+    return adjusted
+
+
+def _format_sig_stars(p_val: float, is_ref: bool = False) -> str:
+    """Returns standard publication significance stars for a p-value."""
+    if is_ref:
+        return "Ref"
+    if pd.isna(p_val):
+        return "N/A"
+    if p_val < 0.001:
+        return "***"
+    if p_val < 0.01:
+        return "**"
+    if p_val < 0.05:
+        return "*"
+    if p_val < 0.1:
+        return "."
+    return "ns"
+
+
+def _extract_patient_followup_series(
+    df: pd.DataFrame,
+    group_cols: Union[str, List[str]],
+    days_col: str = "days_from_baseline",
+    true_followup_col: str = "true_followup_days",
+) -> pd.Series:
+    """
+    Extracts one follow-up duration value per unique patient/record, prioritizing the
+    untruncated 'true_followup_days' column computed prior to any cutoff_days filtering.
+
+    Methodological Rationale:
+    -------------------------
+    When sensitivity analyses restrict model fitting to a shorter time window (e.g., 30, 60,
+    or 90 days), truncating rows removes later measurements and artificially deflates each
+    patient's apparent follow-up length (creating boundary artifacts at t = cutoff_days).
+    Reading from 'true_followup_days' guarantees that cohort retention counts, cluster mean
+    follow-up cutoffs (solid-to-dashed transitions), and cluster median follow-up markers
+    remain invariant and scientifically consistent across all time cutoffs.
+
+    Parameters:
+    -----------
+    df : pd.DataFrame
+        Trajectory DataFrame containing patient identifiers and follow-up columns.
+    group_cols : Union[str, List[str]]
+        Column name(s) identifying unique patient trajectories (e.g., 'medical_record_id'
+        or ['patient_id', 'medical_record_id']).
+    days_col : str
+        Fallback measurement-day column if true_followup_col is absent.
+    true_followup_col : str
+        Untruncated patient follow-up column name (default: 'true_followup_days').
+
+    Returns:
+    --------
+    pd.Series:
+        Series indexed by group_cols containing each patient's follow-up duration in days.
+    """
+    source_col = true_followup_col if true_followup_col in df.columns else days_col
+    return df.groupby(group_cols, observed=True)[source_col].max()
+
+
 def compute_patients_in_observation_table(
     df_model: pd.DataFrame,
     timepoints: Union[List[int], np.ndarray],
     cluster_col: str = "cluster_id",
     patient_id_col: str = "medical_record_id",
     days_col: str = "days_from_baseline",
+    true_followup_col: str = "true_followup_days",
     cluster_config: Optional[Dict[str, Any]] = None,
     include_overall: bool = True,
 ) -> pd.DataFrame:
@@ -292,10 +428,11 @@ def compute_patients_in_observation_table(
     Methodological Definition:
     --------------------------
     A patient (identified by patient_id_col) is counted as 'in observation' at day t if
-    their maximum observed follow-up duration in df_model is >= t. At Day 0, all included
-    patients are in observation (100%). This functions analogously to a Kaplan-Meier
-    'number at risk' table and transparently documents differential attrition and sparse
-    late-window data support across behavioral clusters.
+    their true untruncated follow-up duration ('true_followup_days', computed across their
+    complete measurement history prior to any cutoff_days truncation) is >= t. If
+    'true_followup_days' is not present in df_model, falls back to max(days_col).
+    At Day 0, all included patients are in observation (100%). This functions analogously
+    to a Kaplan-Meier 'number at risk' table and remains invariant across cutoff windows.
 
     Parameters:
     -----------
@@ -308,7 +445,9 @@ def compute_patients_in_observation_table(
     patient_id_col : str
         Column name identifying unique patient records (default: 'medical_record_id').
     days_col : str
-        Column name containing days from baseline (default: 'days_from_baseline').
+        Fallback column name containing days from baseline (default: 'days_from_baseline').
+    true_followup_col : str
+        Column containing untruncated patient follow-up duration (default: 'true_followup_days').
     cluster_config : Optional[Dict[str, Any]]
         Cluster labels and hex colors configuration dictionary.
     include_overall : bool
@@ -320,18 +459,23 @@ def compute_patients_in_observation_table(
         Table with columns ['group_id', 'group_label', 'color', 'Day 0', 'Day 30', ...].
     """
     # 1. Verify required dataframe columns before processing
-    required_cols = [patient_id_col, cluster_col, days_col]
+    fu_col = true_followup_col if true_followup_col in df_model.columns else days_col
+    required_cols = [patient_id_col, cluster_col, fu_col]
     missing_cols = [c for c in required_cols if c not in df_model.columns]
     if missing_cols:
         raise ValueError(
             f"Missing required columns in df_model for observation table: {missing_cols}"
         )
 
-    # 2. Compute maximum observed follow-up day per patient/record
+    # 2. Extract one untruncated follow-up duration per patient/record
     pt_max_df = (
-        df_model.groupby([patient_id_col, cluster_col], observed=True)[days_col]
-        .max()
-        .reset_index()
+        _extract_patient_followup_series(
+            df=df_model,
+            group_cols=[patient_id_col, cluster_col],
+            days_col=days_col,
+            true_followup_col=true_followup_col,
+        )
+        .reset_index(name="followup_days")
     )
 
     timepoints_int = [int(t) for t in timepoints]
@@ -346,7 +490,7 @@ def compute_patients_in_observation_table(
             "color": "#333333",
         }
         for t in timepoints_int:
-            n_obs = int((pt_max_df[days_col] >= t).sum())
+            n_obs = int((pt_max_df["followup_days"] >= t).sum())
             pct_obs = (n_obs / n_total * 100.0) if n_total > 0 else 0.0
             overall_row[f"Day {t}"] = f"{n_obs} ({pct_obs:.0f}%)"
         rows.append(overall_row)
@@ -362,7 +506,7 @@ def compute_patients_in_observation_table(
             "color": get_cluster_color(cid, cluster_config),
         }
         for t in timepoints_int:
-            n_obs = int((c_sub[days_col] >= t).sum())
+            n_obs = int((c_sub["followup_days"] >= t).sum())
             pct_obs = (n_obs / n_c * 100.0) if n_c > 0 else 0.0
             c_row[f"Day {t}"] = f"{n_obs} ({pct_obs:.0f}%)"
         rows.append(c_row)
@@ -370,8 +514,9 @@ def compute_patients_in_observation_table(
     obs_table_df = pd.DataFrame(rows)
 
     # 5. Print diagnostic table to console
+    source_desc = "untruncated total follow-up" if fu_col == true_followup_col else "window-observed follow-up"
     print("\n" + "-" * 80)
-    print("PATIENTS IN OBSERVATION BY FOLLOW-UP MONTH, n (%)")
+    print(f"PATIENTS IN OBSERVATION BY FOLLOW-UP MONTH, n (%) [{source_desc}]")
     print("-" * 80)
     disp_cols = ["group_label"] + [f"Day {t}" for t in timepoints_int]
     print(obs_table_df[disp_cols].rename(columns={"group_label": "Group"}).to_string(index=False))
@@ -385,11 +530,10 @@ def compute_patients_in_observation_table(
 # =============================================================================
 
 def resolve_cluster_column_name(
-    weight: str = "wgc07_eb03",
+    weight: str = "wgc067_eb033",
     algorithm: str = "pam",
-    k: int = 7,
-    available_columns: Optional[List[str]] = None,
-) -> str:
+    k: int = 5,
+    available_columns: Optional[List[str]] = None,) -> str:
     """
     Constructs the canonical cluster column name stored in the SQLite labels table.
     """
@@ -416,15 +560,14 @@ def load_and_prepare_trajectory_data(
     measurements_table: str = "measurements_p1",
     cohort_table: str = "timetoevent_eb_wgc_compl",
     cluster_column: Optional[str] = None,
-    weight: str = "wgc07_eb03",
+    weight: str = "wgc067_eb033",
     algorithm: str = "pam",
-    k: int = 7,
+    k: int = 5,
     cutoff_days: Optional[int] = 365,
     patient_id_col: str = "patient_id",
     medical_record_id_col: str = "medical_record_id",
     measurement_date_col: str = "measurement_date",
-    body_weight_col: str = "weight_kg",
-) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    body_weight_col: str = "weight_kg",) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """
     Loads, merges, and prepares longitudinal measurement trajectories and cross-sectional
     cohort outcome data with cluster labels.
@@ -548,6 +691,19 @@ def load_and_prepare_trajectory_data(
         (trajectory_df[body_weight_col] - first_weight) / first_weight * 100.0
     )
 
+    # 5c. Compute True Untruncated Follow-Up Duration per Patient BEFORE Cutoff Filtering
+    # Calculating total follow-up prior to cutoff_days ensures retention tables, mean/median
+    # follow-up metrics, and solid-to-dashed boundaries remain identical across all cutoffs.
+    trajectory_df["true_followup_days"] = (
+        trajectory_df.groupby([patient_id_col, medical_record_id_col])["days_from_baseline"]
+        .transform("max")
+    )
+    pt_true_fu = trajectory_df.groupby([patient_id_col, medical_record_id_col])["true_followup_days"].first()
+    print(
+        f"  ✓ Computed Untruncated Follow-Up (n={len(pt_true_fu)} records): "
+        f"Mean = {pt_true_fu.mean():.1f} d | Median = {pt_true_fu.median():.1f} d | Max = {pt_true_fu.max():.0f} d"
+    )
+
     # 6. Optional Time Cutoff Filtering
     if cutoff_days is not None:
         raw_count = len(trajectory_df)
@@ -574,10 +730,11 @@ def _plot_trajectory_panel(
     medical_record_id_col: str = "medical_record_id",
     body_weight_col: str = "weight_kg",
     use_pct: bool = True,
-) -> Tuple[float, Optional[np.ndarray], Optional[np.ndarray]]:
+) -> Tuple[float, float, Optional[np.ndarray], Optional[np.ndarray]]:
     """
     Internal helper to render individual faint lines and a length-adjusted LOWESS smoothed mean.
-    Solid line is plotted up to mean follow-up duration; dashed line beyond mean follow-up.
+    Solid line is plotted up to untruncated mean follow-up duration; dashed line beyond mean
+    follow-up; a black dot marker indicates untruncated median follow-up duration.
     """
     n_trajectories = sub_df[[patient_id_col, medical_record_id_col]].drop_duplicates().shape[0]
 
@@ -595,9 +752,15 @@ def _plot_trajectory_panel(
             color=color if color != "red" else NEUTRAL_GRAY,
         )
 
-    # 2. Compute follow-up duration and total weight delta
-    followup_times = sub_df.groupby([patient_id_col, medical_record_id_col])["days_from_baseline"].max()
+    # 2. Compute untruncated follow-up duration (mean & median) and total weight delta
+    followup_times = _extract_patient_followup_series(
+        df=sub_df,
+        group_cols=[patient_id_col, medical_record_id_col],
+        days_col="days_from_baseline",
+        true_followup_col="true_followup_days",
+    )
     mean_followup = float(followup_times.mean()) if len(followup_times) > 0 else 0.0
+    median_followup = float(followup_times.median()) if len(followup_times) > 0 else 0.0
 
     if y_col == "weight_loss_pct":
         # In percentage mode, baseline is 0%, so delta is final observed percentage
@@ -631,7 +794,7 @@ def _plot_trajectory_panel(
             return_sorted=False,
         )
 
-        # Split into solid (<= mean follow-up) and dashed (> mean follow-up) portions
+        # Split into solid (<= untruncated mean follow-up) and dashed (> mean follow-up) portions
         mask_solid = smoothed[:, 0] <= mean_followup
         mask_dashed = smoothed[:, 0] > mean_followup
 
@@ -641,9 +804,15 @@ def _plot_trajectory_panel(
         x_dashed, y_dashed = smoothed[:, 0][mask_dashed], smoothed[:, 1][mask_dashed]
         sem_dashed = sem_smooth_full[mask_dashed]
 
+        # Seamlessly anchor dashed start to the last solid point to avoid visual breaks
+        if len(x_solid) > 0 and len(x_dashed) > 0:
+            x_dashed = np.concatenate([[x_solid[-1]], x_dashed])
+            y_dashed = np.concatenate([[y_solid[-1]], y_dashed])
+            sem_dashed = np.concatenate([[sem_solid[-1]], sem_dashed])
+
         # Draw solid line with 95% CI using cluster-specific color
         line_color = color
-        ax.plot(x_solid, y_solid, color=line_color, linewidth=2.8, label="Smoothed Mean")
+        ax.plot(x_solid, y_solid, color=line_color, linewidth=2.8, label="Smoothed Mean", zorder=3)
         ax.fill_between(
             x_solid,
             y_solid - 1.96 * sem_solid,
@@ -651,17 +820,35 @@ def _plot_trajectory_panel(
             color=line_color,
             alpha=0.25,
             label="95% CI",
+            zorder=2,
         )
 
-        # Draw dashed line beyond mean follow-up
+        # Draw dashed line beyond untruncated mean follow-up
         if len(x_dashed) > 0:
-            ax.plot(x_dashed, y_dashed, color=line_color, linewidth=2.8, linestyle="--")
+            ax.plot(x_dashed, y_dashed, color=line_color, linewidth=2.8, linestyle="--", zorder=3)
             ax.fill_between(
                 x_dashed,
                 y_dashed - 1.96 * sem_dashed,
                 y_dashed + 1.96 * sem_dashed,
                 color=line_color,
                 alpha=0.15,
+                zorder=1,
+            )
+
+        # Place black dot marker at untruncated median follow-up if within plotted x-range
+        if smoothed[:, 0].min() <= median_followup <= smoothed[:, 0].max():
+            y_at_median = float(np.interp(median_followup, smoothed[:, 0], smoothed[:, 1]))
+            ax.plot(
+                median_followup,
+                y_at_median,
+                marker="o",
+                markersize=6.0,
+                color="#111111",
+                markeredgecolor="#ffffff",
+                markeredgewidth=0.9,
+                linestyle="None",
+                label="Median Follow-up",
+                zorder=5,
             )
 
     # Reference clinical thresholds for percentage weight loss
@@ -671,7 +858,8 @@ def _plot_trajectory_panel(
         ax.axhline(-10, color="#888888", linestyle=":", linewidth=0.7, alpha=0.5)
 
     ax.set_title(
-        f"{title} (n={n_trajectories})\nAvg Δ: {avg_delta:+.1f}{unit_str} | Mean Follow-up: {mean_followup:.0f} d",
+        f"{title} (n={n_trajectories})\n"
+        f"Avg Δ: {avg_delta:+.1f}{unit_str} | Follow-up Mean: {mean_followup:.0f} d, Med: {median_followup:.0f} d",
         fontsize=11,
         fontweight="bold",
     )
@@ -680,7 +868,7 @@ def _plot_trajectory_panel(
     ax.legend(loc="upper right", fontsize=8)
     ax.grid(True, linestyle="--", alpha=0.5)
 
-    return mean_followup, smoothed, sem_smooth_full
+    return mean_followup, median_followup, smoothed, sem_smooth_full
 
 
 def plot_cluster_spaghetti(
@@ -695,6 +883,9 @@ def plot_cluster_spaghetti(
     patient_id_col: str = "patient_id",
     medical_record_id_col: str = "medical_record_id",
     body_weight_col: str = "weight_kg",
+    show_n_in_observation: bool = True,
+    dpi: int = 600,
+    save_svg: bool = True,
 ) -> plt.Figure:
     """
     Renders multi-panel length-adjusted spaghetti plots for the whole population,
@@ -765,7 +956,7 @@ def plot_cluster_spaghetti(
     print(f"\n[Spaghetti Plot] Rendering {n_panels}-panel trajectory overview ({len(clusters)} clusters + population + overlay, {ylabel})...")
 
     # Panel 0: Whole Population
-    pop_followup, pop_smoothed, pop_sem = _plot_trajectory_panel(
+    pop_followup, pop_median_fu, pop_smoothed, pop_sem = _plot_trajectory_panel(
         ax=axes_flat[0],
         sub_df=trajectory_df,
         title="Whole Population",
@@ -779,12 +970,13 @@ def plot_cluster_spaghetti(
 
     # Panels 1..K: Individual Clusters
     cluster_followups: Dict[int, float] = {}
+    cluster_median_followups: Dict[int, float] = {}
     for idx, cid in enumerate(clusters):
         c_label = get_cluster_label(cid, cluster_config)
         c_color = get_cluster_color(cid, cluster_config)
         c_data = trajectory_df[trajectory_df["cluster_id"] == cid]
 
-        followup, _, _ = _plot_trajectory_panel(
+        followup, med_followup, _, _ = _plot_trajectory_panel(
             ax=axes_flat[idx + 1],
             sub_df=c_data,
             title=c_label,
@@ -796,43 +988,62 @@ def plot_cluster_spaghetti(
             use_pct=use_pct,
         )
         cluster_followups[cid] = followup
+        cluster_median_followups[cid] = med_followup
 
     # Final Panel: Overlay of Smoothed Mean Curves
     overlay_ax = axes_flat[len(clusters) + 1]
     overlay_ax.set_title("Overlay of Smoothed Mean Trajectories", fontsize=13, fontweight="bold")
 
-    # Reference lines on overlay
+    # Reference clinical thresholds on overlay
     if y_col == "weight_loss_pct":
         overlay_ax.axhline(0, color="#666666", linestyle="-", linewidth=0.8, alpha=0.6)
         overlay_ax.axhline(-5, color="#888888", linestyle="--", linewidth=0.7, alpha=0.5)
         overlay_ax.axhline(-10, color="#888888", linestyle=":", linewidth=0.7, alpha=0.5)
+
+    any_overlay_median = False
 
     # Draw population line on overlay
     if pop_smoothed is not None:
         mask_solid_pop = pop_smoothed[:, 0] <= pop_followup
         mask_dashed_pop = pop_smoothed[:, 0] > pop_followup
+        x_sp, y_sp = pop_smoothed[:, 0][mask_solid_pop], pop_smoothed[:, 1][mask_solid_pop]
+        x_dp, y_dp = pop_smoothed[:, 0][mask_dashed_pop], pop_smoothed[:, 1][mask_dashed_pop]
+        if len(x_sp) > 0 and len(x_dp) > 0:
+            x_dp = np.concatenate([[x_sp[-1]], x_dp])
+            y_dp = np.concatenate([[y_sp[-1]], y_dp])
+
         overlay_ax.plot(
-            pop_smoothed[:, 0][mask_solid_pop],
-            pop_smoothed[:, 1][mask_solid_pop],
+            x_sp,
+            y_sp,
             color=POPULATION_COLOR,
             linewidth=3.0,
             linestyle="--",
             label="Population Benchmark",
+            zorder=3,
         )
-        if np.any(mask_dashed_pop):
+        if len(x_dp) > 0:
             overlay_ax.plot(
-                pop_smoothed[:, 0][mask_dashed_pop],
-                pop_smoothed[:, 1][mask_dashed_pop],
+                x_dp,
+                y_dp,
                 color=POPULATION_COLOR,
                 linewidth=1.8,
                 linestyle=":",
+                zorder=3,
             )
-
-    # Reference clinical thresholds for overlay panel when in percentage mode
-    if y_col == "weight_loss_pct":
-        overlay_ax.axhline(0, color="#666666", linestyle="-", linewidth=0.8, alpha=0.6)
-        overlay_ax.axhline(-5, color="#888888", linestyle="--", linewidth=0.7, alpha=0.5)
-        overlay_ax.axhline(-10, color="#888888", linestyle=":", linewidth=0.7, alpha=0.5)
+        if pop_smoothed[:, 0].min() <= pop_median_fu <= pop_smoothed[:, 0].max():
+            y_pop_med = float(np.interp(pop_median_fu, pop_smoothed[:, 0], pop_smoothed[:, 1]))
+            overlay_ax.plot(
+                pop_median_fu,
+                y_pop_med,
+                marker="o",
+                markersize=5.5,
+                color="#111111",
+                markeredgecolor="#ffffff",
+                markeredgewidth=0.9,
+                linestyle="None",
+                zorder=5,
+            )
+            any_overlay_median = True
 
     # Draw each cluster trajectory on overlay
     for cid in clusters:
@@ -850,38 +1061,207 @@ def plot_cluster_spaghetti(
             )
             mask_solid = c_smoothed[:, 0] <= cluster_followups[cid]
             mask_dashed = c_smoothed[:, 0] > cluster_followups[cid]
+            x_sc, y_sc = c_smoothed[:, 0][mask_solid], c_smoothed[:, 1][mask_solid]
+            x_dc, y_dc = c_smoothed[:, 0][mask_dashed], c_smoothed[:, 1][mask_dashed]
+            if len(x_sc) > 0 and len(x_dc) > 0:
+                x_dc = np.concatenate([[x_sc[-1]], x_dc])
+                y_dc = np.concatenate([[y_sc[-1]], y_dc])
 
             overlay_ax.plot(
-                c_smoothed[:, 0][mask_solid],
-                c_smoothed[:, 1][mask_solid],
+                x_sc,
+                y_sc,
                 color=c_color,
                 linewidth=2.5,
                 label=c_label,
+                zorder=3,
             )
-            if np.any(mask_dashed):
+            if len(x_dc) > 0:
                 overlay_ax.plot(
-                    c_smoothed[:, 0][mask_dashed],
-                    c_smoothed[:, 1][mask_dashed],
+                    x_dc,
+                    y_dc,
                     color=c_color,
                     linewidth=2.5,
                     linestyle="--",
+                    zorder=3,
                 )
+
+            c_med = cluster_median_followups[cid]
+            if c_smoothed[:, 0].min() <= c_med <= c_smoothed[:, 0].max():
+                y_c_med = float(np.interp(c_med, c_smoothed[:, 0], c_smoothed[:, 1]))
+                overlay_ax.plot(
+                    c_med,
+                    y_c_med,
+                    marker="o",
+                    markersize=5.5,
+                    color="#111111",
+                    markeredgecolor="#ffffff",
+                    markeredgewidth=0.9,
+                    linestyle="None",
+                    zorder=5,
+                )
+                any_overlay_median = True
+
+    if any_overlay_median:
+        overlay_ax.plot(
+            [],
+            [],
+            marker="o",
+            markersize=5.5,
+            color="#111111",
+            markeredgecolor="#ffffff",
+            markeredgewidth=0.9,
+            linestyle="None",
+            label="Median Follow-up",
+        )
 
     overlay_ax.set_xlabel("Days from Baseline", fontsize=10)
     overlay_ax.set_ylabel(ylabel, fontsize=10)
     overlay_ax.legend(loc="upper right", fontsize=8)
     overlay_ax.grid(True, linestyle="--", alpha=0.5)
 
-    # Apply standardized 30-day (monthly) x-axis grid steps across all panels
+    # Apply standardized 30-day (monthly) x-axis grid steps across all active panels
     day_ticks = _compute_30day_ticks(float(trajectory_df["days_from_baseline"].max()), step=30)
     x_pad = max(3.0, float(day_ticks[-1]) * 0.03)
-    for ax_panel in axes_flat[: len(clusters) + 2]:
+    for ax_panel in axes_flat[: n_panels]:
         ax_panel.set_xticks(day_ticks)
         ax_panel.set_xlim(-x_pad, float(day_ticks[-1]) + x_pad)
 
-    # Hide any unused subplots
-    for i in range(len(clusters) + 2, len(axes_flat)):
-        axes_flat[i].set_visible(False)
+    # Ensure bottom-most active panels above empty slots still show x-axis tick labels
+    n_empty = (n_rows * n_cols) - n_panels
+    if n_empty >= 1 and n_rows >= 2:
+        start_empty_col = n_cols - n_empty
+        for col_idx in range(start_empty_col, n_cols):
+            above_idx = (n_rows - 2) * n_cols + col_idx
+            if above_idx < n_panels:
+                axes_flat[above_idx].tick_params(axis="x", labelbottom=True)
+
+    spaghetti_note = (
+        "Note: Solid lines show LOWESS smoothed means up to untruncated mean follow-up; "
+        "dashed lines indicate post-mean follow-up;\n"
+        "black dots mark untruncated median follow-up; shaded bands represent ±1.96 × SEM."
+    )
+
+    # Place untruncated 'In observation, n (%)' table + explanatory Note in empty trailing panel(s)
+    if show_n_in_observation and n_empty >= 1:
+        gs = axes[0, 0].get_gridspec()
+        for i in range(n_panels, len(axes_flat)):
+            axes_flat[i].remove()
+
+        start_empty_col = n_cols - n_empty
+        ax_info = fig.add_subplot(gs[n_rows - 1, start_empty_col:])
+        ax_info.set_xlim(0.0, 1.0)
+        ax_info.set_ylim(0.0, 1.0)
+        for spine in ax_info.spines.values():
+            spine.set_visible(False)
+        ax_info.tick_params(left=False, bottom=False, labelleft=False, labelbottom=False)
+        ax_info.grid(False)
+        ax_info.set_facecolor("none")
+
+        obs_table_df = compute_patients_in_observation_table(
+            df_model=trajectory_df,
+            timepoints=day_ticks,
+            cluster_col="cluster_id",
+            patient_id_col=medical_record_id_col,
+            days_col="days_from_baseline",
+            true_followup_col="true_followup_days",
+            cluster_config=cluster_config,
+            include_overall=True,
+        )
+
+        # Panel title & column header layout scaled gracefully to available width
+        n_cols_tbl = len(day_ticks)
+        font_hdr = 10.5 if n_empty >= 2 and n_cols_tbl <= 8 else 9.0
+        font_cell = 10.0 if n_empty >= 2 and n_cols_tbl <= 8 else 8.2
+
+        ax_info.text(
+            0.02,
+            0.94,
+            "Patients in observation, n (%)  [untruncated total follow-up]",
+            ha="left",
+            va="top",
+            fontsize=font_hdr + 1.0,
+            fontweight="bold",
+            color="#222222",
+        )
+
+        # Evenly space monthly day columns from x = 0.22 to x = 0.96
+        x_positions = np.linspace(0.22, 0.96, n_cols_tbl) if n_cols_tbl > 1 else np.array([0.50])
+        y_header = 0.82
+        ax_info.text(0.02, y_header, "Group", ha="left", va="center", fontsize=font_hdr, fontweight="bold", color="#222222")
+        for x_pos, t_day in zip(x_positions, day_ticks):
+            ax_info.text(
+                float(x_pos),
+                y_header,
+                f"Day {int(t_day)}",
+                ha="center",
+                va="center",
+                fontsize=font_hdr,
+                fontweight="bold",
+                color="#222222",
+            )
+        ax_info.plot([0.01, 0.99], [0.77, 0.77], color="#aaaaaa", linewidth=1.0)
+
+        # Render Overall + per-cluster rows colored by cluster palette
+        n_tbl_rows = len(obs_table_df)
+        y_rows = np.linspace(0.70, 0.27, n_tbl_rows) if n_tbl_rows > 1 else np.array([0.55])
+        for r_idx, (_, row) in enumerate(obs_table_df.iterrows()):
+            y_r = float(y_rows[r_idx])
+            r_color = row["color"]
+            r_label = row["group_label"]
+            is_overall = (row["group_id"] == "overall")
+
+            ax_info.text(
+                0.02,
+                y_r,
+                r_label,
+                ha="left",
+                va="center",
+                fontsize=font_cell,
+                fontweight="bold",
+                color=r_color,
+            )
+            for x_pos, t_day in zip(x_positions, day_ticks):
+                ax_info.text(
+                    float(x_pos),
+                    y_r,
+                    row[f"Day {int(t_day)}"],
+                    ha="center",
+                    va="center",
+                    fontsize=font_cell,
+                    fontweight="bold" if is_overall else "normal",
+                    color=r_color,
+                )
+            if is_overall and n_tbl_rows > 1:
+                y_div = 0.5 * (y_rows[0] + y_rows[1])
+                ax_info.plot([0.01, 0.99], [y_div, y_div], color="#dddddd", linewidth=0.9)
+
+        # Render boxed explanatory Note cleanly below the table inside the merged panel
+        ax_info.text(
+            0.02,
+            0.04,
+            spaghetti_note,
+            ha="left",
+            va="bottom",
+            fontsize=9.2 if n_empty >= 2 else 8.0,
+            fontstyle="italic",
+            color="#333333",
+            bbox=dict(boxstyle="round,pad=0.4", facecolor="#ffffff", edgecolor="#cccccc", alpha=0.95),
+        )
+    else:
+        # Hide any unused subplots and place Note along figure bottom
+        for i in range(n_panels, len(axes_flat)):
+            axes_flat[i].set_visible(False)
+        fig.text(
+            0.5,
+            0.008,
+            spaghetti_note.replace("\n", " "),
+            ha="center",
+            va="bottom",
+            fontsize=9.5,
+            fontstyle="italic",
+            color="#333333",
+            bbox=dict(boxstyle="round,pad=0.35", facecolor="#ffffff", edgecolor="#cccccc", alpha=0.92),
+        )
 
     metric_name = "Percentage Weight Loss" if y_col == "weight_loss_pct" else "Weight Loss"
     fig.suptitle(
@@ -889,7 +1269,7 @@ def plot_cluster_spaghetti(
         fontsize=16,
         fontweight="bold",
     )
-    plt.tight_layout(rect=[0, 0.03, 1, 0.96])
+    plt.tight_layout(rect=[0, 0.04 if (not show_n_in_observation or n_empty == 0) else 0.02, 1, 0.96])
 
     # Save figure if path specified
     dest_path = output_filepath
@@ -897,10 +1277,13 @@ def plot_cluster_spaghetti(
         dest_path = os.path.join(_resolve_path(output_dir), f"spaghetti_trajectories_{title_suffix.strip(' ()')}.png")
 
     if dest_path is not None:
-        dest_path = _resolve_path(dest_path)
-        os.makedirs(os.path.dirname(os.path.abspath(dest_path)), exist_ok=True)
-        fig.savefig(dest_path, dpi=300, bbox_inches="tight")
-        print(f"  ✓ Saved Spaghetti Trajectory Figure: '{dest_path}'")
+        _save_publication_figure(
+            fig=fig,
+            dest_path=dest_path,
+            label="Spaghetti Trajectory Figure",
+            dpi=dpi,
+            save_svg=save_svg,
+        )
 
     return fig
 
@@ -916,7 +1299,9 @@ def compute_nadir_weight_loss_metrics(
     medical_record_id_col: str = "medical_record_id",
     body_weight_col: str = "weight_kg",
     days_col: str = "days_from_baseline",
-    cluster_config_path: Optional[Union[str, Dict]] = None,) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    cluster_config_path: Optional[Union[str, Dict]] = None,
+    fdr_adjust: bool = True,
+) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """
     Computes patient-level nadir and weight regain metrics and performs a statistical
     comparison across behavioral phenotype clusters.
@@ -997,6 +1382,8 @@ def compute_nadir_weight_loss_metrics(
     ]
 
     summary_rows = []
+    raw_anova_ps = []
+    raw_kw_ps = []
     for m in metrics_meta:
         m_id = m["id"]
         row: Dict[str, Any] = {"Metric": m["name"]}
@@ -1015,20 +1402,27 @@ def compute_nadir_weight_loss_metrics(
 
         # Statistical tests across clusters
         valid_groups = [g for g in cluster_groups if len(g) > 0]
+        f_p, kw_p = np.nan, np.nan
         if len(valid_groups) > 1:
             try:
-                f_stat, f_p = stats.f_oneway(*valid_groups)
-                kw_stat, kw_p = stats.kruskal(*valid_groups)
-                row["ANOVA p-val"] = f"{f_p:.4f}"
-                row["Kruskal p-val"] = f"{kw_p:.4f}"
+                _, f_p = stats.f_oneway(*valid_groups)
+                _, kw_p = stats.kruskal(*valid_groups)
             except Exception:
-                row["ANOVA p-val"] = "N/A"
-                row["Kruskal p-val"] = "N/A"
-        else:
-            row["ANOVA p-val"] = "N/A"
-            row["Kruskal p-val"] = "N/A"
+                f_p, kw_p = np.nan, np.nan
 
+        raw_anova_ps.append(f_p)
+        raw_kw_ps.append(kw_p)
         summary_rows.append(row)
+
+    # Apply Benjamini-Hochberg FDR adjustment across the 3 evaluated nadir/regain metrics if enabled
+    adj_anova_ps = _apply_fdr_bh(raw_anova_ps) if fdr_adjust else np.asarray(raw_anova_ps, dtype=float)
+    adj_kw_ps = _apply_fdr_bh(raw_kw_ps) if fdr_adjust else np.asarray(raw_kw_ps, dtype=float)
+    anova_col = "ANOVA p-val (FDR)" if fdr_adjust else "ANOVA p-val"
+    kw_col = "Kruskal p-val (FDR)" if fdr_adjust else "Kruskal p-val"
+
+    for i, row in enumerate(summary_rows):
+        row[anova_col] = f"{adj_anova_ps[i]:.4f}" if pd.notna(adj_anova_ps[i]) else "N/A"
+        row[kw_col] = f"{adj_kw_ps[i]:.4f}" if pd.notna(adj_kw_ps[i]) else "N/A"
 
     summary_df = pd.DataFrame(summary_rows)
 
@@ -1038,7 +1432,8 @@ def compute_nadir_weight_loss_metrics(
     print("=" * 80)
     print(f"Cohort Size:        {len(patient_df)} patients across {len(clusters)} clusters")
     print("Metrics Evaluated:  Max Weight Loss (%), Weight Regain (%), Total Weight Loss (%)")
-    print("Statistical Tests:  One-way ANOVA (F-test) & Kruskal-Wallis (H-test)")
+    p_adj_note = " | Multiple Testing: BH-FDR across 3 metrics" if fdr_adjust else " | Unadjusted p-values"
+    print(f"Statistical Tests:  One-way ANOVA (F-test) & Kruskal-Wallis (H-test){p_adj_note}")
     print("=" * 80)
     pd.set_option("display.max_columns", None)
     pd.set_option("display.width", 1000)
@@ -1131,49 +1526,79 @@ def fit_trajectory_mixed_model(
     print("-" * 80)
     print(f"Strategy:     {coding_str}")
     print(f"Formula:      {formula}")
-    print(f"Grouping:     Random intercept & slope per '{medical_record_id_col}'")
+    print(f"Grouping:     Random intercept & slope (time scaled to 30-day months) per '{medical_record_id_col}'")
     print(f"Covariates:   {'Adjusted (' + ', '.join(available_covs) + ')' if covariates_included else 'Unadjusted'}")
-    print("Fitting model via L-BFGS optimizer (this may take a few moments)...")
+    print("Fitting model via two-stage Powell + L-BFGS optimizer (this may take a few moments)...")
 
+    # Scale random-slope time to 30-day months (days / 30.0) for numerical conditioning of the
+    # random-effects covariance matrix; this is mathematically equivalent to raw days.
+    df_model["_re_time_months"] = df_model["days_from_baseline"] / 30.0
+
+    re_structure = "RI+RS"
+    rs_fallback_reason = "None (RI+RS converged cleanly)"
     try:
-        # First attempt: Random intercept and random slope
+        # First attempt: Random intercept and random slope (RI+RS)
         model = smf.mixedlm(
             formula,
             data=df_model,
             groups=df_model[medical_record_id_col],
-            re_formula="~days_from_baseline",
+            re_formula="~_re_time_months",
         )
-        result = model.fit(method=["lbfgs"], maxiter=200)
+        result = model.fit(method=["powell", "lbfgs"], maxiter=500)
 
-        # Check whether random slope covariance is well-conditioned & positive definite
+        # Diagnose exact covariance & convergence validity of the RI+RS fit
         is_cov_valid = False
+        diag_reasons = []
+        if not result.converged:
+            diag_reasons.append("Powell+L-BFGS optimizer did not converge within maxiter=500")
         try:
             cov = result.cov_params()
-            if np.all(np.linalg.eigvals(cov) > 0) and not np.any(np.isnan(result.bse)):
+            eigs = np.linalg.eigvals(cov)
+            min_eig = float(np.min(np.real(eigs)))
+            has_nan_bse = bool(np.any(np.isnan(result.bse)))
+            if min_eig <= 0:
+                diag_reasons.append(f"non-positive-definite covariance (min eigenvalue = {min_eig:.2e})")
+            if has_nan_bse:
+                diag_reasons.append("NaN standard errors")
+            if hasattr(result, "cov_re") and result.cov_re is not None and result.cov_re.shape[0] >= 2:
+                re_vals = np.asarray(result.cov_re, dtype=float)
+                slope_var = float(re_vals[1, 1])
+                if slope_var < 1e-8:
+                    diag_reasons.append(f"boundary random-slope variance ({slope_var:.2e})")
+            if min_eig > 0 and not has_nan_bse:
                 is_cov_valid = True
-        except Exception:
+        except Exception as cov_e:
+            diag_reasons.append(f"covariance inspection failed ({cov_e})")
             is_cov_valid = False
 
         if not result.converged or not is_cov_valid:
-            print("  ⚠️ Random slope covariance is singular/non-positive-definite. Falling back to robust random intercept model...")
+            re_structure = "RI"
+            rs_fallback_reason = "; ".join(diag_reasons) if diag_reasons else "singular/non-positive-definite covariance"
+            print(f"  ⚠️ Random slope model rejected ({rs_fallback_reason}). Falling back to random intercept only (RI)...")
             model = smf.mixedlm(
                 formula,
                 data=df_model,
                 groups=df_model[medical_record_id_col],
                 re_formula="~1",
             )
-            result = model.fit(method=["lbfgs"], maxiter=200)
+            result = model.fit(method=["powell", "lbfgs"], maxiter=500)
     except Exception as e:
-        print(f"  Note: Random slope optimization encountered: {e}. Fitting random intercept model...")
+        re_structure = "RI"
+        rs_fallback_reason = f"optimizer exception: {e}"
+        print(f"  Note: Random slope optimization encountered: {e}. Falling back to random intercept only (RI)...")
         model = smf.mixedlm(
             formula,
             data=df_model,
             groups=df_model[medical_record_id_col],
             re_formula="~1",
         )
-        result = model.fit(method=["lbfgs"], maxiter=200)
+        result = model.fit(method=["powell", "lbfgs"], maxiter=500)
 
-    print(f"  ✓ LMM Fitting Complete! Converged: {result.converged}, Log-Likelihood: {result.llf:.2f}")
+    # Persist exact random-effects specification on the result object for figures and tables
+    result.random_effects_structure = re_structure
+    result.rs_fallback_reason = rs_fallback_reason
+    re_desc = "RI+RS (Random Intercept + Slope)" if re_structure == "RI+RS" else "RI (Random Intercept Only)"
+    print(f"  ✓ LMM Fitting Complete! Structure: {re_desc} | Converged: {result.converged} | Log-Likelihood: {result.llf:.2f}")
     return result, df_model
 
 
@@ -1185,6 +1610,7 @@ def analyze_trajectory_mixed_model(
     patient_id_col: str = "medical_record_id",
     cluster_config_path: Optional[Union[str, Dict]] = None,
     body_weight_col: Optional[str] = None,
+    fdr_adjust: bool = True,
 ) -> Dict[str, Any]:
     """
     Performs rigorous hypothesis testing on Linear Mixed-Effects Model (LMM) trajectories.
@@ -1276,7 +1702,12 @@ def analyze_trajectory_mixed_model(
     rows = []
     for cid in clusters:
         sub_c = df_model[df_model["cluster_id"].astype(str) == str(cid)]
-        pt_fus = sub_c.groupby(patient_id_col)["days_from_baseline"].max()
+        pt_fus = _extract_patient_followup_series(
+            df=sub_c,
+            group_cols=patient_id_col,
+            days_col="days_from_baseline",
+            true_followup_col="true_followup_days",
+        )
         n_pts = len(pt_fus)
         mean_fu = float(pt_fus.mean()) if n_pts > 0 else np.nan
         median_fu = float(pt_fus.median()) if n_pts > 0 else np.nan
@@ -1295,7 +1726,7 @@ def analyze_trajectory_mixed_model(
         if use_deviation_coding:
             contrast_type = "vs. Grand Mean"
             if cid < k - 1:
-                # Explicit level in Sum coding
+                # Explicit level in Sum coding: trajectory interaction terms (df = n_spline)
                 terms = [p for p in inter_terms if f"[S.{cid}]" in p]
                 if terms:
                     w_c = lmm_result.wald_test(terms)
@@ -1303,6 +1734,15 @@ def analyze_trajectory_mixed_model(
                     pval_c = float(w_c.pvalue)
                 else:
                     stat_c, pval_c = np.nan, np.nan
+
+                # Per-cluster baseline main effect vs. grand mean (df = 1)
+                b_terms = [p for p in cluster_main if f"[S.{cid}]" in p]
+                if b_terms:
+                    w_b = lmm_result.wald_test(b_terms)
+                    stat_b = float(np.squeeze(w_b.statistic))
+                    pval_b = float(w_b.pvalue)
+                else:
+                    stat_b, pval_b = np.nan, np.nan
             else:
                 # Omitted level in Sum coding: beta_{k-1} = -sum(beta_0 ... beta_{k-2})
                 R = np.zeros((n_spline, len(param_names)))
@@ -1317,10 +1757,27 @@ def analyze_trajectory_mixed_model(
                     pval_c = float(w_c.pvalue)
                 except Exception:
                     stat_c, pval_c = np.nan, np.nan
+
+                # Omitted level baseline main effect: beta_{k-1} = -sum(beta_0 ... beta_{k-2}) (df = 1)
+                R_base = np.zeros((1, len(param_names)))
+                for c_other in clusters[:-1]:
+                    b_matches = [p for p in cluster_main if f"[S.{c_other}]" in p]
+                    for p_m in b_matches:
+                        R_base[0, param_names.index(p_m)] = 1.0
+                try:
+                    if np.any(R_base != 0):
+                        w_b = lmm_result.wald_test(R_base)
+                        stat_b = float(np.squeeze(w_b.statistic))
+                        pval_b = float(w_b.pvalue)
+                    else:
+                        stat_b, pval_b = np.nan, np.nan
+                except Exception:
+                    stat_b, pval_b = np.nan, np.nan
         else:
             contrast_type = f"vs. {get_cluster_label(reference_cluster, cluster_config)}"
             if cid == reference_cluster:
                 stat_c, pval_c = np.nan, np.nan
+                stat_b, pval_b = np.nan, np.nan
             else:
                 terms = [p for p in inter_terms if f"[{cid}]" in p or f"[T.{cid}]" in p]
                 if terms:
@@ -1330,19 +1787,13 @@ def analyze_trajectory_mixed_model(
                 else:
                     stat_c, pval_c = np.nan, np.nan
 
-        # Formatting significance flag
-        if pd.isna(pval_c):
-            stars = "Ref" if not use_deviation_coding and cid == reference_cluster else "N/A"
-        elif pval_c < 0.001:
-            stars = "***"
-        elif pval_c < 0.01:
-            stars = "**"
-        elif pval_c < 0.05:
-            stars = "*"
-        elif pval_c < 0.1:
-            stars = "."
-        else:
-            stars = "ns"
+                b_terms = [p for p in cluster_main if f"[{cid}]" in p or f"[T.{cid}]" in p]
+                if b_terms:
+                    w_b = lmm_result.wald_test(b_terms)
+                    stat_b = float(np.squeeze(w_b.statistic))
+                    pval_b = float(w_b.pvalue)
+                else:
+                    stat_b, pval_b = np.nan, np.nan
 
         rows.append({
             "cluster_id": cid,
@@ -1352,17 +1803,41 @@ def analyze_trajectory_mixed_model(
             "mean_followup_days": round(mean_fu, 1) if not np.isnan(mean_fu) else np.nan,
             "median_followup_days": round(median_fu, 1) if not np.isnan(median_fu) else np.nan,
             delta_col_name: round(delta_val, 2) if not np.isnan(delta_val) else np.nan,
+            "baseline_wald_chi2": round(stat_b, 2) if not np.isnan(stat_b) else np.nan,
+            "baseline_p_raw": pval_b,
             "wald_chi2": round(stat_c, 2) if not np.isnan(stat_c) else np.nan,
             "df": n_spline,
-            "p_value": pval_c,
-            "significance": stars,
+            "p_value_raw": pval_c,
+            "is_ref": (not use_deviation_coding and cid == reference_cluster),
         })
 
     contrast_df = pd.DataFrame(rows)
 
+    # Apply Benjamini-Hochberg FDR across per-cluster baseline contrasts (df=1) and trajectory contrasts (df=n_spline)
+    contrast_df["baseline_p_fdr"] = _apply_fdr_bh(contrast_df["baseline_p_raw"].values)
+    contrast_df["baseline_p_value"] = contrast_df["baseline_p_fdr"] if fdr_adjust else contrast_df["baseline_p_raw"]
+    contrast_df["baseline_significance"] = [
+        _format_sig_stars(p_v, is_ref=bool(is_r))
+        for p_v, is_r in zip(contrast_df["baseline_p_value"], contrast_df["is_ref"])
+    ]
+
+    contrast_df["p_value_fdr"] = _apply_fdr_bh(contrast_df["p_value_raw"].values)
+    contrast_df["p_value"] = contrast_df["p_value_fdr"] if fdr_adjust else contrast_df["p_value_raw"]
+    contrast_df["significance"] = [
+        _format_sig_stars(p_v, is_ref=bool(is_r))
+        for p_v, is_r in zip(contrast_df["p_value"], contrast_df["is_ref"])
+    ]
+    contrast_df = contrast_df.drop(columns=["is_ref"])
+
+    # Infer random-effects structure if not explicitly attached
+    re_struct = getattr(lmm_result, "random_effects_structure", None)
+    if re_struct is None:
+        cov_re = getattr(lmm_result, "cov_re", None)
+        re_struct = "RI+RS" if (cov_re is not None and cov_re.shape[0] >= 2) else "RI"
+
     # Print publication-grade diagnostics
     print("\n" + "=" * 80)
-    print("LONGITUDINAL TRAJECTORY STATISTICAL ANALYSIS (LMM WALD TESTS)")
+    print(f"LONGITUDINAL TRAJECTORY STATISTICAL ANALYSIS (LMM WALD TESTS | {re_struct})")
     print("=" * 80)
     p_traj_str = "< 0.0001" if p_traj < 0.0001 else f"= {p_traj:.4f}"
     p_base_str = "< 0.0001" if p_base < 0.0001 else f"= {p_base:.4f}"
@@ -1376,8 +1851,22 @@ def analyze_trajectory_mixed_model(
     print(f"\n2. Baseline Differences (Cluster Main Effect):")
     print(f"   Omnibus Wald Chi2 = {chi2_base:.2f} (df={df_base}), p-value {p_base_str}")
 
-    print(f"\n3. Per-Cluster Trajectory Contrasts ({contrast_type}):")
-    disp_cols = ["cluster_id", "cluster_label", "n_patients", "mean_followup_days", delta_col_name, "wald_chi2", "p_value", "significance"]
+    fdr_label = " [BH-FDR Adjusted]" if fdr_adjust else " [Unadjusted]"
+    print(f"\n3. Per-Cluster Contrasts ({contrast_type}){fdr_label}:")
+    base_disp = (
+        ["baseline_p_fdr", "baseline_significance"] if fdr_adjust else ["baseline_p_value", "baseline_significance"]
+    ) if not is_pct else []
+    traj_disp = (
+        ["wald_chi2", "p_value_raw", "p_value_fdr", "significance"] if fdr_adjust else ["wald_chi2", "p_value", "significance"]
+    )
+    disp_cols = [
+        "cluster_id",
+        "cluster_label",
+        "n_patients",
+        "mean_followup_days",
+        "median_followup_days",
+        delta_col_name,
+    ] + base_disp + traj_disp
     print(contrast_df[disp_cols].to_string(index=False))
     print("=" * 80 + "\n")
 
@@ -1385,6 +1874,8 @@ def analyze_trajectory_mixed_model(
         "omnibus_trajectory": {"chi2": chi2_traj, "df": df_traj, "p_value": p_traj},
         "omnibus_baseline": {"chi2": chi2_base, "df": df_base, "p_value": p_base},
         "cluster_contrasts_df": contrast_df,
+        "fdr_adjusted": fdr_adjust,
+        "random_effects_structure": re_struct,
     }
 
 
@@ -1403,6 +1894,9 @@ def plot_lmm_predicted_trajectories(
     use_pct: Optional[bool] = None,
     patient_id_col: str = "medical_record_id",
     show_n_in_observation: bool = True,
+    fdr_adjust: bool = True,
+    dpi: int = 600,
+    save_svg: bool = True,
 ) -> plt.Figure:
     """
     Renders model-predicted mean weight loss trajectories per cluster over a standardized time grid.
@@ -1494,13 +1988,19 @@ def plot_lmm_predicted_trajectories(
                 df_model=df_model,
                 patient_id_col=patient_id_col,
                 cluster_config_path=cluster_config_path,
+                fdr_adjust=fdr_adjust,
             )
         except Exception as e:
             print(f"Warning: Could not compute trajectory statistics for annotation: {e}")
             stats_summary = None
 
-    # Calculate overall cohort mean follow-up
-    all_pt_fus = df_model.groupby(patient_id_col)["days_from_baseline"].max()
+    # Calculate overall untruncated cohort mean follow-up
+    all_pt_fus = _extract_patient_followup_series(
+        df=df_model,
+        group_cols=patient_id_col,
+        days_col="days_from_baseline",
+        true_followup_col="true_followup_days",
+    )
     cohort_mean_fu = float(all_pt_fus.mean()) if len(all_pt_fus) > 0 else 0.0
 
     # Extract design info and covariance for analytical standard errors
@@ -1524,6 +2024,7 @@ def plot_lmm_predicted_trajectories(
             cluster_col="cluster_id",
             patient_id_col=patient_id_col,
             days_col="days_from_baseline",
+            true_followup_col="true_followup_days",
             cluster_config=cluster_config,
             include_overall=True,
         )
@@ -1540,6 +2041,26 @@ def plot_lmm_predicted_trajectories(
         )
     else:
         fig, ax = plt.subplots(figsize=figsize)
+
+    any_median_plotted = False
+
+    # Check whether to render compact 2-column table legend (Baseline + Trajectory p-values)
+    # Used for absolute weight (kg) models where baseline differences are clinically meaningful.
+    use_two_col_legend = (
+        (not use_pct)
+        and annotate_statistics
+        and (stats_summary is not None)
+        and ("baseline_p_value" in stats_summary["cluster_contrasts_df"].columns)
+    )
+    two_col_rows: List[Tuple[str, str, str, str]] = []
+
+    def _fmt_compact_p(p_val: float, stars: str) -> str:
+        if pd.isna(p_val) or stars == "Ref":
+            return "Ref" if stars == "Ref" else "N/A"
+        star_s = stars if stars not in ("ns", "Ref", "N/A") else ""
+        if p_val < 0.001:
+            return f"<0.001{star_s}"
+        return f"{p_val:.3f}{star_s}"
 
     for cid in clusters:
         pred_df = pd.DataFrame({
@@ -1583,51 +2104,68 @@ def plot_lmm_predicted_trajectories(
         legend_lbl = c_label
         if annotate_statistics and stats_summary is not None:
             c_df = stats_summary["cluster_contrasts_df"]
+            is_fdr = bool(stats_summary.get("fdr_adjusted", False))
+            p_tag = "p_FDR" if is_fdr else "p"
             c_row = c_df[c_df["cluster_id"].astype(str) == str(cid)]
             if not c_row.empty:
                 pval_c = c_row.iloc[0]["p_value"]
                 stars_c = c_row.iloc[0]["significance"]
-                if pd.isna(pval_c) or stars_c == "Ref":
-                    legend_lbl = f"{c_label} (Ref)"
-                elif pval_c < 0.001:
-                    legend_lbl = f"{c_label} (p < 0.001***)"
+                if use_two_col_legend:
+                    pval_b = c_row.iloc[0]["baseline_p_value"]
+                    stars_b = c_row.iloc[0]["baseline_significance"]
+                    base_str = _fmt_compact_p(pval_b, stars_b)
+                    traj_str = _fmt_compact_p(pval_c, stars_c)
+                    two_col_rows.append((c_color, c_label, base_str, traj_str))
+                    legend_lbl = "_nolegend_"
                 else:
-                    star_suffix = f"{stars_c}" if stars_c != "ns" else ""
-                    legend_lbl = f"{c_label} (p = {pval_c:.3f}{star_suffix})"
+                    if pd.isna(pval_c) or stars_c == "Ref":
+                        legend_lbl = f"{c_label} (Ref)"
+                    elif pval_c < 0.001:
+                        legend_lbl = f"{c_label} ({p_tag} < 0.001***)"
+                    else:
+                        star_suffix = f"{stars_c}" if stars_c != "ns" else ""
+                        legend_lbl = f"{c_label} ({p_tag} = {pval_c:.3f}{star_suffix})"
 
-        # Determine cutoff day for dashing
+        # Determine untruncated mean & median follow-up for solid/dashed split and median marker
         sub_c = df_model[df_model["cluster_id"].astype(str) == str(cid)]
-        pt_fus = sub_c.groupby(patient_id_col)["days_from_baseline"].max()
+        pt_fus = _extract_patient_followup_series(
+            df=sub_c,
+            group_cols=patient_id_col,
+            days_col="days_from_baseline",
+            true_followup_col="true_followup_days",
+        )
         c_mean_fu = float(pt_fus.mean()) if len(pt_fus) > 0 else cohort_mean_fu
+        c_median_fu = float(pt_fus.median()) if len(pt_fus) > 0 else np.nan
 
         if dashing_cutoff == "cluster_mean":
             cutoff_day = c_mean_fu
         elif dashing_cutoff == "cohort_mean":
             cutoff_day = cohort_mean_fu
         elif dashing_cutoff == "max":
-            cutoff_day = float(sub_c["days_from_baseline"].max())
+            cutoff_day = float(pt_fus.max()) if len(pt_fus) > 0 else max_obs_day
         elif isinstance(dashing_cutoff, (int, float)):
             cutoff_day = float(dashing_cutoff)
         else:
             cutoff_day = c_mean_fu
 
         pred_vals = np.asarray(preds)
+        ci_low = pred_vals - 1.96 * se_pred if (show_ci and se_pred is not None) else None
+        ci_high = pred_vals + 1.96 * se_pred if (show_ci and se_pred is not None) else None
 
         # 1. High-density observed follow-up window (solid line & confidence band)
         obs_mask = time_grid <= cutoff_day
+        x_obs, y_obs = time_grid[obs_mask], pred_vals[obs_mask]
         ax.plot(
-            time_grid[obs_mask],
-            pred_vals[obs_mask],
+            x_obs,
+            y_obs,
             color=c_color,
             linewidth=2.8,
             label=legend_lbl,
             zorder=3,
         )
-        if show_ci and se_pred is not None:
-            ci_low = pred_vals - 1.96 * se_pred
-            ci_high = pred_vals + 1.96 * se_pred
+        if ci_low is not None and ci_high is not None and len(x_obs) > 0:
             ax.fill_between(
-                time_grid[obs_mask],
+                x_obs,
                 ci_low[obs_mask],
                 ci_high[obs_mask],
                 color=c_color,
@@ -1636,26 +2174,78 @@ def plot_lmm_predicted_trajectories(
             )
 
         # 2. Sparse cohort extrapolation window (dashed line & light band)
-        ext_mask = time_grid >= cutoff_day
-        if np.sum(ext_mask) > 1:
+        ext_mask = time_grid > cutoff_day
+        x_ext, y_ext = time_grid[ext_mask], pred_vals[ext_mask]
+        if len(x_ext) > 0:
+            # Seamlessly connect dashed segment to last solid point to prevent visual break
+            if len(x_obs) > 0:
+                x_ext_plot = np.concatenate([[x_obs[-1]], x_ext])
+                y_ext_plot = np.concatenate([[y_obs[-1]], y_ext])
+                ci_low_ext = np.concatenate([[ci_low[obs_mask][-1]], ci_low[ext_mask]]) if ci_low is not None else None
+                ci_high_ext = np.concatenate([[ci_high[obs_mask][-1]], ci_high[ext_mask]]) if ci_high is not None else None
+            else:
+                x_ext_plot, y_ext_plot = x_ext, y_ext
+                ci_low_ext = ci_low[ext_mask] if ci_low is not None else None
+                ci_high_ext = ci_high[ext_mask] if ci_high is not None else None
+
             ax.plot(
-                time_grid[ext_mask],
-                pred_vals[ext_mask],
+                x_ext_plot,
+                y_ext_plot,
                 color=c_color,
                 linewidth=1.8,
                 linestyle="--",
                 alpha=0.75,
                 zorder=3,
             )
-            if show_ci and se_pred is not None:
+            if ci_low_ext is not None and ci_high_ext is not None:
                 ax.fill_between(
-                    time_grid[ext_mask],
-                    ci_low[ext_mask],
-                    ci_high[ext_mask],
+                    x_ext_plot,
+                    ci_low_ext,
+                    ci_high_ext,
                     color=c_color,
                     alpha=0.08 if use_pct else 0.07,
                     zorder=1,
                 )
+
+        # 3. Black dot marker at untruncated cluster median follow-up (if inside plotted range)
+        if pd.notna(c_median_fu) and (time_grid.min() <= c_median_fu <= time_grid.max()):
+            y_med = float(np.interp(c_median_fu, time_grid, pred_vals))
+            ax.plot(
+                c_median_fu,
+                y_med,
+                marker="o",
+                markersize=6.0,
+                color="#111111",
+                markeredgecolor="#ffffff",
+                markeredgewidth=0.9,
+                linestyle="None",
+                zorder=5,
+            )
+            any_median_plotted = True
+
+    # Always indicate random-effects structure (RI vs. RI+RS) as a standard legend entry
+    re_struct = getattr(lmm_result, "random_effects_structure", None)
+    if re_struct is None and stats_summary is not None:
+        re_struct = stats_summary.get("random_effects_structure", None)
+    if re_struct is None:
+        cov_re = getattr(lmm_result, "cov_re", None)
+        re_struct = "RI+RS" if (cov_re is not None and cov_re.shape[0] >= 2) else "RI"
+    re_legend_lbl = "Random effects: RI+RS" if re_struct == "RI+RS" else "Random effects: RI only"
+
+    if not use_two_col_legend:
+        if any_median_plotted:
+            ax.plot(
+                [],
+                [],
+                marker="o",
+                markersize=6.0,
+                color="#111111",
+                markeredgecolor="#ffffff",
+                markeredgewidth=0.9,
+                linestyle="None",
+                label="Cluster median follow-up",
+            )
+        ax.plot([], [], linestyle="None", marker="", label=re_legend_lbl)
 
     # Reference clinical thresholds for percentage weight loss mode
     if use_pct:
@@ -1673,30 +2263,122 @@ def plot_lmm_predicted_trajectories(
         omni = stats_summary["omnibus_trajectory"]
         p_val = omni["p_value"]
         p_str = "p < 0.001" if p_val < 0.001 else f"p = {p_val:.4f}"
-        stars = "***" if p_val < 0.001 else ("**" if p_val < 0.01 else ("*" if p_val < 0.05 else "ns"))
-        sub_title = (
-            f"Trajectory Differences (Cluster × Time Spline): Omnibus Wald χ² = {omni['chi2']:.2f} "
-            f"(df={omni['df']}), {p_str} [{stars}]"
-        )
+        stars = _format_sig_stars(p_val)
+        if (not use_pct) and ("omnibus_baseline" in stats_summary):
+            omni_b = stats_summary["omnibus_baseline"]
+            pb_val = omni_b["p_value"]
+            pb_str = "p < 0.001" if pb_val < 0.001 else f"p = {pb_val:.4f}"
+            b_stars = _format_sig_stars(pb_val)
+            sub_title = (
+                f"Baseline: Wald χ² = {omni_b['chi2']:.2f} (df={omni_b['df']}), {pb_str} [{b_stars}]  |  "
+                f"Trajectory (Cluster × Time): Wald χ² = {omni['chi2']:.2f} (df={omni['df']}), {p_str} [{stars}]"
+            )
+        else:
+            sub_title = (
+                f"Trajectory Differences (Cluster × Time Spline): Omnibus Wald χ² = {omni['chi2']:.2f} "
+                f"(df={omni['df']}), {p_str} [{stars}]"
+            )
         full_title = f"LMM-predicted {metric_name} trajectories by cluster {title_suffix}\n{sub_title}".strip()
     else:
         full_title = f"LMM-predicted {metric_name} trajectories by cluster {title_suffix}".strip()
 
-    ax.set_title(full_title, fontsize=13, fontweight="bold", pad=12)
+    ax.set_title(full_title, fontsize=12.5 if (not use_pct and annotate_statistics) else 13, fontweight="bold", pad=12)
     ax.set_xlabel("Follow-up length (days)", fontsize=12)
     ax.set_ylabel(ylabel, fontsize=12)
     ax.set_xticks(day_ticks)
     ax.set_xlim(-x_pad, float(day_ticks[-1]) + x_pad)
     ax.tick_params(axis="x", labelbottom=True)
-    ax.legend(title="Clusters vs. rest-of-cohort", loc=legend_loc, fontsize=10)
+
+    if use_two_col_legend and two_col_rows:
+        # Build borderless, default sans-serif 2-column legend matching %WL plot aesthetics exactly
+        is_fdr_leg = bool(stats_summary.get("fdr_adjusted", False)) if stats_summary is not None else False
+        leg_title = f"Cluster vs. grand mean ({'p_FDR' if is_fdr_leg else 'p'})"
+        text_color = plt.rcParams.get("text.color", "#262626")
+        tp = dict(size=10, color=text_color)
+
+        def _line_da(col: str) -> DrawingArea:
+            da = DrawingArea(20, 10, 0, 0)
+            da.add_artist(Line2D([0, 20], [5, 5], color=col, linewidth=2.8))
+            return da
+
+        def _dot_da() -> DrawingArea:
+            da = DrawingArea(20, 10, 0, 0)
+            da.add_artist(
+                Line2D(
+                    [10],
+                    [5],
+                    marker="o",
+                    markersize=6.0,
+                    color="#111111",
+                    markeredgecolor="#ffffff",
+                    markeredgewidth=0.9,
+                    linestyle="None",
+                )
+            )
+            return da
+
+        def _blank_da() -> DrawingArea:
+            return DrawingArea(20, 10, 0, 0)
+
+        # Header + Cluster rows packed with matched row heights in default sans-serif font
+        col_hl = [
+            HPacker(children=[_blank_da(), TextArea(" ", textprops=tp)], align="center", pad=0, sep=6)
+        ] + [
+            HPacker(children=[_line_da(r[0]), TextArea(r[1], textprops=tp)], align="center", pad=0, sep=6)
+            for r in two_col_rows
+        ]
+        col_base = [TextArea("Baseline", textprops=tp)] + [TextArea(r[2], textprops=tp) for r in two_col_rows]
+        col_traj = [TextArea("Trajectory", textprops=tp)] + [TextArea(r[3], textprops=tp) for r in two_col_rows]
+
+        v_hl = VPacker(children=col_hl, align="left", pad=0, sep=4.5)
+        v_base = VPacker(children=col_base, align="left", pad=0, sep=4.5)
+        v_traj = VPacker(children=col_traj, align="left", pad=0, sep=4.5)
+
+        table_hbox = HPacker(children=[v_hl, v_base, v_traj], align="top", pad=0, sep=12)
+
+        footer_rows = []
+        if any_median_plotted:
+            footer_rows.append(
+                HPacker(
+                    children=[_dot_da(), TextArea("Cluster median follow-up", textprops=tp)],
+                    align="center",
+                    pad=0,
+                    sep=6,
+                )
+            )
+        footer_rows.append(
+            HPacker(
+                children=[_blank_da(), TextArea(re_legend_lbl, textprops=tp)],
+                align="center",
+                pad=0,
+                sep=6,
+            )
+        )
+        footer_vbox = VPacker(children=footer_rows, align="left", pad=0, sep=4.5)
+
+        body_vbox = VPacker(children=[table_hbox, footer_vbox], align="left", pad=0, sep=4.5)
+        title_ta = TextArea(leg_title, textprops=tp)
+        main_vbox = VPacker(children=[title_ta, body_vbox], align="center", pad=0, sep=5)
+
+        anchored_leg = AnchoredOffsetbox(
+            loc=legend_loc,
+            child=main_vbox,
+            pad=0.4,
+            borderpad=0.5,
+            frameon=False,
+        )
+        ax.add_artist(anchored_leg)
+    else:
+        ax.legend(title="Cluster vs. grand mean", loc=legend_loc, fontsize=10, frameon=False)
     ax.grid(True, linestyle="--", alpha=0.6)
 
-    # Informative footnote explaining confidence bands and the solid vs dashed transitions
+    # Informative footnote explaining confidence bands, untruncated mean split, and median markers
     ci_note = "Shaded bands indicate 95% confidence intervals (±1.96 × SE). " if show_ci and cov_fe is not None else ""
+    med_note = "; black dots mark cluster median follow-up" if any_median_plotted else ""
     ax.text(
         0.015,
         0.025,
-        f"Note: {ci_note}Solid lines represent trajectories up to cluster mean follow-up; dashed lines indicate sparse cohort extrapolation.",
+        f"{ci_note}Solid lines represent trajectories up to cluster mean follow-up; dashed lines indicate extrapolation beyond mean{med_note}.",
         transform=ax.transAxes,
         fontsize=8.5,
         fontstyle="italic",
@@ -1784,10 +2466,13 @@ def plot_lmm_predicted_trajectories(
         dest_path = os.path.join(_resolve_path(output_dir), f"lmm_predicted_trajectories_{title_suffix.strip(' ()')}.png")
 
     if dest_path is not None:
-        dest_path = _resolve_path(dest_path)
-        os.makedirs(os.path.dirname(os.path.abspath(dest_path)), exist_ok=True)
-        fig.savefig(dest_path, dpi=300, bbox_inches="tight")
-        print(f"  ✓ Saved LMM Predicted Trajectory Figure: '{dest_path}'")
+        _save_publication_figure(
+            fig=fig,
+            dest_path=dest_path,
+            label="LMM Predicted Trajectory Figure",
+            dpi=dpi,
+            save_svg=save_svg,
+        )
 
     return fig
 
@@ -1805,6 +2490,7 @@ def fit_outcome_regressions(
     output_table_name: Optional[str] = "cluster_outcome_regressions",
     cluster_config_path: Optional[Union[str, Dict]] = None,
     save_to_db: bool = True,
+    fdr_adjust: bool = True,
 ) -> pd.DataFrame:
     """
     Fits multivariable regression models predicting key prospective clinical outcomes:
@@ -1850,6 +2536,7 @@ def fit_outcome_regressions(
     print(f"Reference Cluster:  {ref_label} (ID: {reference_cluster})")
     print(f"Comparison Groups:  {[get_cluster_label(c, cluster_config) for c in clusters_non_ref]}")
     print(f"Covariate Control:  {'Adjusted (age, sex, baseline BMI)' if adjust_for_covariates else 'Unadjusted'}")
+    print(f"Multiple Testing:   {'BH-FDR adjusted (omnibus across outcomes; contrasts within each outcome)' if fdr_adjust else 'Unadjusted p-values'}")
     print("=" * 80)
 
     # Reorder cluster categories so reference_cluster is baseline
@@ -1933,8 +2620,25 @@ def fit_outcome_regressions(
 
     results_df = pd.DataFrame(results_rows)
 
+    # Apply Benjamini-Hochberg FDR adjustment when enabled
+    if fdr_adjust and not results_df.empty:
+        # 1. Adjust omnibus p-values across the evaluated clinical outcome models
+        if "Omnibus_p_value" in results_df.columns:
+            results_df["Omnibus_p_raw"] = results_df["Omnibus_p_value"]
+            results_df["Omnibus_p_value"] = _apply_fdr_bh(results_df["Omnibus_p_raw"].values)
+
+        # 2. Within each outcome model, adjust the per-cluster contrast p-values across non-reference clusters
+        p_cols = [f"{get_cluster_label(cid, cluster_config)}: p-value" for cid in clusters_non_ref]
+        p_cols_present = [c for c in p_cols if c in results_df.columns]
+        if len(p_cols_present) > 1:
+            for idx in results_df.index:
+                raw_row_p = [results_df.loc[idx, c] for c in p_cols_present]
+                adj_row_p = _apply_fdr_bh(raw_row_p)
+                for c_name, p_adj in zip(p_cols_present, adj_row_p):
+                    results_df.loc[idx, c_name] = p_adj
+
     # Print clean diagnostics table
-    print("\nREGRESSION OUTCOME SUMMARY:")
+    print(f"\nREGRESSION OUTCOME SUMMARY ({'BH-FDR Adjusted p-values' if fdr_adjust else 'Unadjusted p-values'}):")
     pd.set_option("display.max_columns", None)
     pd.set_option("display.width", 1000)
     print(results_df.to_string(index=False))
@@ -1964,6 +2668,8 @@ def plot_cluster_kaplan_meier(
     max_days: Optional[int] = 365,
     cumulative_event: bool = True,
     figsize: Tuple[int, int] = (12, 8),
+    dpi: int = 600,
+    save_svg: bool = True,
 ) -> Tuple[plt.Figure, pd.DataFrame]:
     """
     Renders publication-ready Kaplan-Meier curves assessing time to achieving
@@ -2118,10 +2824,13 @@ def plot_cluster_kaplan_meier(
         dest_path = os.path.join(_resolve_path(output_dir), "kaplan_meier_10pct_wl.png")
 
     if dest_path is not None:
-        dest_path = _resolve_path(dest_path)
-        os.makedirs(os.path.dirname(os.path.abspath(dest_path)), exist_ok=True)
-        fig.savefig(dest_path, dpi=300, bbox_inches="tight")
-        print(f"  ✓ Saved Kaplan-Meier Figure: '{dest_path}'")
+        _save_publication_figure(
+            fig=fig,
+            dest_path=dest_path,
+            label="Kaplan-Meier Figure",
+            dpi=dpi,
+            save_svg=save_svg,
+        )
 
     return fig, summary_df
 
@@ -2138,10 +2847,10 @@ def run_cluster_modeling_pipeline(
     cluster_table: str = "jaccard_gower_cluster_labels",
     measurements_table: str = "measurements_p1",
     cohort_table: str = "timetoevent_eb_wgc_compl",
-    distance_config: str = "wgc07_eb03",
+    distance_config: str = "wgc067_eb033",
     algorithm: str = "pam",
-    k: int = 7,
-    cutoff_days: int = 365,
+    k: int = 5,
+    cutoff_days: int = 180,
     reference_cluster: int = 0,
     adjust_for_covariates: bool = False,
     time_degree: int = 2,
@@ -2149,6 +2858,9 @@ def run_cluster_modeling_pipeline(
     save_to_db: bool = True,
     ci_bands: bool = True,
     show_n_in_observation: bool = True,
+    fdr_adjust: bool = True,
+    dpi: int = 600,
+    save_svg: bool = True,
 ) -> Dict[str, Any]:
     """
     End-to-end execution pipeline conducting:
@@ -2198,6 +2910,9 @@ def run_cluster_modeling_pipeline(
         Whether to render 95% confidence interval bands on LMM trajectory curves (default: True).
     show_n_in_observation : bool
         Whether to render the monthly n (%) in-observation table below LMM trajectory plots (default: True).
+    fdr_adjust : bool
+        Whether to apply Benjamini-Hochberg FDR correction to p-value families across nadir
+        comparisons, per-cluster LMM contrasts, and outcome regressions (default: True).
 
     Returns:
     --------
@@ -2231,39 +2946,42 @@ def run_cluster_modeling_pipeline(
         cutoff_days=cutoff_days,
     )
 
+    cutoff_tag = f"{cutoff_days}d" if cutoff_days is not None else "full"
+    cutoff_label = f"{cutoff_days}-Day Cutoff" if cutoff_days is not None else "Full Follow-Up"
+
     # 2. Descriptive Spaghetti Plots (Absolute kg & Percentage %)
     fig_spaghetti_kg = plot_cluster_spaghetti(
         trajectory_df=trajectory_df,
-        output_filepath=os.path.join(out_dir, f"spaghetti_kg_{prefix}_{cutoff_days}d.png") if out_dir else None,
+        output_filepath=os.path.join(out_dir, f"spaghetti_kg_{prefix}_{cutoff_tag}.png") if out_dir else None,
         cluster_config_path=cluster_config_path,
-        title_suffix=f"({cutoff_days}-Day Cutoff, Absolute kg)",
+        title_suffix=f"({cutoff_label}, Absolute kg)",
         use_pct=False,
+        show_n_in_observation=show_n_in_observation,
+        dpi=dpi,
+        save_svg=save_svg,
     )
     fig_spaghetti_pct = plot_cluster_spaghetti(
         trajectory_df=trajectory_df,
-        output_filepath=os.path.join(out_dir, f"spaghetti_pct_{prefix}_{cutoff_days}d.png") if out_dir else None,
+        output_filepath=os.path.join(out_dir, f"spaghetti_pct_{prefix}_{cutoff_tag}.png") if out_dir else None,
         cluster_config_path=cluster_config_path,
-        title_suffix=f"({cutoff_days}-Day Cutoff, % Weight Loss)",
+        title_suffix=f"({cutoff_label}, % Weight Loss)",
         use_pct=True,
+        show_n_in_observation=show_n_in_observation,
+        dpi=dpi,
+        save_svg=save_svg,
     )
-    # Save standard path for backward compatibility
-    if out_dir:
-        plot_cluster_spaghetti(
-            trajectory_df=trajectory_df,
-            output_filepath=os.path.join(out_dir, f"spaghetti_{prefix}_{cutoff_days}d.png"),
-            cluster_config_path=cluster_config_path,
-            title_suffix=f"({cutoff_days}-Day Cutoff)",
-            use_pct=True,
-        )
 
     # 2b. Cluster-Based Nadir & Weight Regain Metrics Comparison
     nadir_summary_df, patient_nadir_df = compute_nadir_weight_loss_metrics(
         trajectory_df=trajectory_df,
         cluster_col="cluster_id",
         cluster_config_path=cluster_config_path,
+        fdr_adjust=fdr_adjust,
     )
 
     # 3. Linear Mixed-Effects Models (LMM)
+    adj_label = "Adjusted" if adjust_for_covariates else "Unadjusted"
+
     # 3a. Absolute Body Weight (kg)
     lmm_result_kg, df_model_kg = fit_trajectory_mixed_model(
         trajectory_df=trajectory_df,
@@ -2279,19 +2997,23 @@ def run_cluster_modeling_pipeline(
         patient_id_col="medical_record_id",
         cluster_config_path=cluster_config_path,
         body_weight_col="weight_kg",
+        fdr_adjust=fdr_adjust,
     )
     fig_lmm_kg = plot_lmm_predicted_trajectories(
         lmm_result=lmm_result_kg,
         df_model=df_model_kg,
-        output_filepath=os.path.join(out_dir, f"lmm_predicted_kg_{prefix}.png") if out_dir else None,
+        output_filepath=os.path.join(out_dir, f"lmm_predicted_kg_{prefix}_{cutoff_tag}.png") if out_dir else None,
         cluster_config_path=cluster_config_path,
-        title_suffix=f"({prefix}, {'Adjusted' if adjust_for_covariates else 'Unadjusted'}, Absolute kg)",
+        title_suffix=f"({prefix}, {cutoff_label}, {adj_label}, Absolute kg)",
         stats_summary=trajectory_analysis_kg,
         dashing_cutoff="cluster_mean",
         show_ci=ci_bands,
         use_pct=False,
         patient_id_col="medical_record_id",
         show_n_in_observation=show_n_in_observation,
+        fdr_adjust=fdr_adjust,
+        dpi=dpi,
+        save_svg=save_svg,
     )
 
     # 3b. Percentage Weight Loss (%) - Centered at Zero
@@ -2309,35 +3031,24 @@ def run_cluster_modeling_pipeline(
         patient_id_col="medical_record_id",
         cluster_config_path=cluster_config_path,
         body_weight_col="weight_loss_pct",
+        fdr_adjust=fdr_adjust,
     )
     fig_lmm_pct = plot_lmm_predicted_trajectories(
         lmm_result=lmm_result_pct,
         df_model=df_model_pct,
-        output_filepath=os.path.join(out_dir, f"lmm_predicted_pct_{prefix}.png") if out_dir else None,
+        output_filepath=os.path.join(out_dir, f"lmm_predicted_pct_{prefix}_{cutoff_tag}.png") if out_dir else None,
         cluster_config_path=cluster_config_path,
-        title_suffix=f"({prefix}, {'Adjusted' if adjust_for_covariates else 'Unadjusted'}, % Weight Loss)",
+        title_suffix=f"({prefix}, {cutoff_label}, {adj_label}, % Weight Loss)",
         stats_summary=trajectory_analysis_pct,
         dashing_cutoff="cluster_mean",
         show_ci=ci_bands,
         use_pct=True,
         patient_id_col="medical_record_id",
         show_n_in_observation=show_n_in_observation,
+        fdr_adjust=fdr_adjust,
+        dpi=dpi,
+        save_svg=save_svg,
     )
-    # Save standard path for backward compatibility
-    if out_dir:
-        plot_lmm_predicted_trajectories(
-            lmm_result=lmm_result_pct,
-            df_model=df_model_pct,
-            output_filepath=os.path.join(out_dir, f"lmm_predicted_{prefix}.png"),
-            cluster_config_path=cluster_config_path,
-            title_suffix=f"({prefix}, {'Adjusted' if adjust_for_covariates else 'Unadjusted'})",
-            stats_summary=trajectory_analysis_pct,
-            dashing_cutoff="cluster_mean",
-            show_ci=ci_bands,
-            use_pct=True,
-            patient_id_col="medical_record_id",
-            show_n_in_observation=show_n_in_observation,
-        )
 
     # Save trajectory statistical test results to SQLite
     if save_to_db and output_db_path:
@@ -2367,16 +3078,19 @@ def run_cluster_modeling_pipeline(
         output_table_name=reg_table_name,
         cluster_config_path=cluster_config_path,
         save_to_db=save_to_db,
+        fdr_adjust=fdr_adjust,
     )
 
     # 5. Kaplan-Meier Survival Analysis for 10% Weight Loss
     fig_km, km_summary_df = plot_cluster_kaplan_meier(
         cohort_df=cohort_df,
         cluster_col="cluster_id",
-        output_filepath=os.path.join(out_dir, f"kaplan_meier_10pct_wl_{prefix}.png") if out_dir else None,
+        output_filepath=os.path.join(out_dir, f"kaplan_meier_10pct_wl_{prefix}_{cutoff_tag}.png") if out_dir else None,
         cluster_config_path=cluster_config_path,
         max_days=cutoff_days,
         cumulative_event=True,
+        dpi=dpi,
+        save_svg=save_svg,
     )
 
     # Save KM summary table to SQLite
@@ -2415,6 +3129,1024 @@ def run_cluster_modeling_pipeline(
 
 
 # =============================================================================
+# PART 6: LMM SENSITIVITY ANALYSES (MEASUREMENT AVAILABILITY, DROPOUT & BINNING)
+# =============================================================================
+
+def _format_median_iqr(series: pd.Series, decimals: int = 1) -> str:
+    """Formats a numeric pandas Series as 'Median [Q1 - Q3]'."""
+    clean = series.dropna()
+    if len(clean) == 0:
+        return "N/A"
+    med = float(clean.median())
+    q1 = float(clean.quantile(0.25))
+    q3 = float(clean.quantile(0.75))
+    return f"{med:.{decimals}f} [{q1:.{decimals}f} - {q3:.{decimals}f}]"
+
+
+def compute_measurement_availability_summary(
+    trajectory_df: pd.DataFrame,
+    cluster_col: str = "cluster_id",
+    patient_id_col: str = "medical_record_id",
+    days_col: str = "days_from_baseline",
+    true_followup_col: str = "true_followup_days",
+    cluster_config_path: Optional[Union[str, Dict]] = None,
+    fdr_adjust: bool = True,
+) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """
+    Computes patient-level and cluster-level measurement availability and follow-up metrics
+    (Median [IQR] and Kruskal-Wallis between-cluster comparison).
+
+    Scientific Rationale:
+    ---------------------
+    In real-world longitudinal cohorts with self-weighing, irregular visit density and
+    differential follow-up duration across clusters can influence linear mixed-effects model
+    precision and Wald statistics. This function audits three patient-level metrics per cluster:
+      1. Measurements per patient (count within the analyzed observation window).
+      2. Weighing frequency / interval (patient-level median days between consecutive weigh-ins).
+      3. Untruncated follow-up duration (total observed follow-up length in days).
+
+    Parameters:
+    -----------
+    trajectory_df : pd.DataFrame
+        Longitudinal trajectory DataFrame containing patient records, clusters, and visit days.
+    cluster_col : str
+        Cluster assignment column name (default: 'cluster_id').
+    patient_id_col : str
+        Unique patient/record identifier column (default: 'medical_record_id').
+    days_col : str
+        Measurement day relative to baseline column (default: 'days_from_baseline').
+    true_followup_col : str
+        Untruncated follow-up duration column computed prior to cutoff filtering.
+    cluster_config_path : Optional[Union[str, Dict]]
+        Cluster labels/colors config path or dict.
+
+    Returns:
+    --------
+    Tuple[pd.DataFrame, pd.DataFrame]:
+        - summary_df: Publication-ready table (Overall, per cluster, and Kruskal-Wallis p-values).
+        - patient_metrics_df: Patient-level metrics dataframe for downstream auditing/export.
+    """
+    # 1. Verify required columns before processing
+    required_cols = [patient_id_col, cluster_col, days_col]
+    missing = [c for c in required_cols if c not in trajectory_df.columns]
+    if missing:
+        raise ValueError(f"Missing required columns for measurement availability summary: {missing}")
+
+    cluster_config = load_cluster_config(cluster_config_path)
+    fu_col = true_followup_col if true_followup_col in trajectory_df.columns else days_col
+
+    # 2. Compute patient-level measurement count, median inter-measurement interval, and follow-up
+    patient_rows = []
+    sorted_df = trajectory_df.sort_values([patient_id_col, days_col])
+    for pid, grp in sorted_df.groupby(patient_id_col, observed=True):
+        cid = grp[cluster_col].iloc[0]
+        days_vals = grp[days_col].dropna().sort_values().values
+        n_meas = int(len(days_vals))
+
+        # Consecutive day gaps between measurements (requires >= 2 measurements)
+        if n_meas >= 2:
+            diffs = np.diff(days_vals)
+            # Retain non-negative consecutive intervals
+            valid_diffs = diffs[diffs >= 0]
+            med_interval = float(np.median(valid_diffs)) if len(valid_diffs) > 0 else np.nan
+        else:
+            med_interval = np.nan
+
+        fu_days = float(grp[fu_col].max())
+        patient_rows.append({
+            patient_id_col: pid,
+            cluster_col: cid,
+            "cluster_label": get_cluster_label(cid, cluster_config),
+            "n_measurements": n_meas,
+            "median_interval_days": med_interval,
+            "followup_days": fu_days,
+        })
+
+    patient_metrics_df = pd.DataFrame(patient_rows)
+    clusters = sorted(patient_metrics_df[cluster_col].unique())
+
+    def _summarize_group(sub: pd.DataFrame, label: str) -> Dict[str, Any]:
+        n_pts = len(sub)
+        n_with_int = int(sub["median_interval_days"].notna().sum())
+        return {
+            "Group": label,
+            "N_Patients": n_pts,
+            "Total_Measurements": int(sub["n_measurements"].sum()),
+            "Measurements_per_Patient_Median_IQR": _format_median_iqr(sub["n_measurements"], decimals=1),
+            "Meas_Median": round(float(sub["n_measurements"].median()), 2) if n_pts > 0 else np.nan,
+            "Meas_Q1": round(float(sub["n_measurements"].quantile(0.25)), 2) if n_pts > 0 else np.nan,
+            "Meas_Q3": round(float(sub["n_measurements"].quantile(0.75)), 2) if n_pts > 0 else np.nan,
+            "N_Patients_With_Intervals": n_with_int,
+            "Interval_Days_Median_IQR": _format_median_iqr(sub["median_interval_days"], decimals=1),
+            "Interval_Median": round(float(sub["median_interval_days"].median()), 2) if n_with_int > 0 else np.nan,
+            "Interval_Q1": round(float(sub["median_interval_days"].quantile(0.25)), 2) if n_with_int > 0 else np.nan,
+            "Interval_Q3": round(float(sub["median_interval_days"].quantile(0.75)), 2) if n_with_int > 0 else np.nan,
+            "Followup_Days_Median_IQR": _format_median_iqr(sub["followup_days"], decimals=1),
+            "Followup_Median": round(float(sub["followup_days"].median()), 2) if n_pts > 0 else np.nan,
+            "Followup_Q1": round(float(sub["followup_days"].quantile(0.25)), 2) if n_pts > 0 else np.nan,
+            "Followup_Q3": round(float(sub["followup_days"].quantile(0.75)), 2) if n_pts > 0 else np.nan,
+            "Followup_Mean_SD": (
+                f"{sub['followup_days'].mean():.1f} (+/- {sub['followup_days'].std():.1f})"
+                if n_pts > 0
+                else "N/A"
+            ),
+        }
+
+    # 3. Build Overall + Per-Cluster rows
+    summary_rows = [_summarize_group(patient_metrics_df, "Overall Population")]
+    for cid in clusters:
+        c_sub = patient_metrics_df[patient_metrics_df[cluster_col] == cid]
+        summary_rows.append(_summarize_group(c_sub, get_cluster_label(cid, cluster_config)))
+
+    # 4. Kruskal-Wallis omnibus tests across clusters for each metric
+    def _kw_raw_p(col: str) -> float:
+        groups = [
+            patient_metrics_df.loc[patient_metrics_df[cluster_col] == cid, col].dropna().values
+            for cid in clusters
+        ]
+        groups = [g for g in groups if len(g) > 0]
+        if len(groups) < 2:
+            return np.nan
+        try:
+            _, pval = stats.kruskal(*groups)
+            return float(pval)
+        except Exception:
+            return np.nan
+
+    def _fmt_p(pval: float, prefix: str = "p") -> str:
+        if pd.isna(pval):
+            return "N/A"
+        return f"{prefix} < 0.0001" if pval < 0.0001 else f"{prefix} = {pval:.4f}"
+
+    kw_cols = ["n_measurements", "median_interval_days", "followup_days"]
+    kw_raw_ps = [_kw_raw_p(c) for c in kw_cols]
+    kw_final_ps = _apply_fdr_bh(kw_raw_ps) if fdr_adjust else np.asarray(kw_raw_ps, dtype=float)
+    p_prefix = "p_FDR" if fdr_adjust else "p"
+    kw_label = (
+        "Kruskal-Wallis p_FDR (BH-FDR across 3 metrics)"
+        if fdr_adjust
+        else "Kruskal-Wallis p-value (across clusters)"
+    )
+
+    summary_rows.append({
+        "Group": kw_label,
+        "N_Patients": np.nan,
+        "Total_Measurements": np.nan,
+        "Measurements_per_Patient_Median_IQR": _fmt_p(kw_final_ps[0], prefix=p_prefix),
+        "Meas_Median": np.nan,
+        "Meas_Q1": np.nan,
+        "Meas_Q3": np.nan,
+        "N_Patients_With_Intervals": np.nan,
+        "Interval_Days_Median_IQR": _fmt_p(kw_final_ps[1], prefix=p_prefix),
+        "Interval_Median": np.nan,
+        "Interval_Q1": np.nan,
+        "Interval_Q3": np.nan,
+        "Followup_Days_Median_IQR": _fmt_p(kw_final_ps[2], prefix=p_prefix),
+        "Followup_Median": np.nan,
+        "Followup_Q1": np.nan,
+        "Followup_Q3": np.nan,
+        "Followup_Mean_SD": "",
+    })
+
+    summary_df = pd.DataFrame(summary_rows)
+
+    # 5. Print diagnostics
+    print("\n" + "=" * 80)
+    print("MEASUREMENT AVAILABILITY & FOLLOW-UP DURATION SUMMARY (MEDIAN [IQR])")
+    print("=" * 80)
+    disp_cols = [
+        "Group",
+        "N_Patients",
+        "Total_Measurements",
+        "Measurements_per_Patient_Median_IQR",
+        "Interval_Days_Median_IQR",
+        "Followup_Days_Median_IQR",
+        "Followup_Mean_SD",
+    ]
+    print(summary_df[disp_cols].to_string(index=False))
+    print("=" * 80 + "\n")
+
+    return summary_df, patient_metrics_df
+
+
+def compare_dropout_vs_retainer_trajectories(
+    trajectory_df: pd.DataFrame,
+    retention_threshold_days: int = 60,
+    body_weight_col: str = "weight_kg",
+    adjust_for_covariates: bool = False,
+    time_degree: int = 2,
+    patient_id_col: str = "medical_record_id",
+    days_col: str = "days_from_baseline",
+    true_followup_col: str = "true_followup_days",
+    output_filepath: Optional[str] = None,
+    title_suffix: str = "",
+    show_ci: bool = True,
+    figsize: Tuple[int, int] = (10, 6.5),
+    dpi: int = 600,
+    save_svg: bool = True,
+) -> Dict[str, Any]:
+    """
+    Pattern-mixture informative dropout sensitivity analysis: directly compares early weight
+    trajectories (0 to retention_threshold_days) between Early Dropouts
+    (true_followup_days < retention_threshold_days) and Retainers
+    (true_followup_days >= retention_threshold_days) using a linear mixed-effects model.
+
+    Scientific Rationale:
+    ---------------------
+    Standard LMMs rely on the Missing At Random (MAR) assumption. Comparing the early
+    weight-change curves of patients who subsequently drop out before day T against patients
+    retained to day T or beyond directly tests whether attrition is associated with worse
+    (or different) early weight-loss trajectories (informative dropout).
+
+    Parameters:
+    -----------
+    trajectory_df : pd.DataFrame
+        Longitudinal trajectory DataFrame (must contain patient_id_col, days_col, body_weight_col).
+    retention_threshold_days : int
+        Follow-up threshold in days separating Early Dropouts (< T) from Retainers (>= T) (default: 60).
+    body_weight_col : str
+        Outcome variable ('weight_kg' or 'weight_loss_pct').
+    adjust_for_covariates : bool
+        Whether to adjust for age, sex_f, and baseline_bmi.
+    time_degree : int
+        Polynomial degree for the B-spline time basis (default: 2, quadratic).
+    patient_id_col : str
+        Grouping ID column for random effects (default: 'medical_record_id').
+    days_col : str
+        Follow-up day column (default: 'days_from_baseline').
+    true_followup_col : str
+        Untruncated follow-up duration column (default: 'true_followup_days').
+    output_filepath : Optional[str]
+        Destination path to save 300 DPI PNG plot.
+    title_suffix : str
+        Extra descriptor appended to figure title.
+    show_ci : bool
+        Whether to render 95% confidence bands around each group curve.
+    figsize : Tuple[int, int]
+        Figure size dimensions.
+
+    Returns:
+    --------
+    Dict[str, Any]:
+        Dictionary containing fitted 'lmm_result', 'stats_row' (dict), 'figure',
+        'n_retainers', and 'n_dropouts'.
+    """
+    # 1. Verify required columns
+    fu_col = true_followup_col if true_followup_col in trajectory_df.columns else days_col
+    required_cols = [patient_id_col, days_col, body_weight_col, fu_col]
+    missing = [c for c in required_cols if c not in trajectory_df.columns]
+    if missing:
+        raise ValueError(f"Missing required columns for dropout vs. retainer analysis: {missing}")
+
+    # 2. Restrict to the shared early window (0..retention_threshold_days) and classify patients
+    df_early = trajectory_df[trajectory_df[days_col] <= retention_threshold_days].copy()
+    pt_fu_map = _extract_patient_followup_series(
+        df=trajectory_df,
+        group_cols=patient_id_col,
+        days_col=days_col,
+        true_followup_col=true_followup_col,
+    )
+    df_early["_pt_true_fu"] = df_early[patient_id_col].map(pt_fu_map)
+
+    ret_label = f"Retainers (>={retention_threshold_days}d)"
+    drop_label = f"Early Dropouts (<{retention_threshold_days}d)"
+    df_early["retention_group"] = np.where(
+        df_early["_pt_true_fu"] >= retention_threshold_days, ret_label, drop_label
+    )
+    df_early["retention_group"] = pd.Categorical(
+        df_early["retention_group"], categories=[ret_label, drop_label], ordered=True
+    )
+
+    n_ret = int(df_early.loc[df_early["retention_group"] == ret_label, patient_id_col].nunique())
+    n_drop = int(df_early.loc[df_early["retention_group"] == drop_label, patient_id_col].nunique())
+
+    # 3. Build LMM formula matching the primary trajectory specification
+    if time_degree == 2:
+        time_spline = f"patsy.bs({days_col}, df=3, degree={time_degree})"
+    else:
+        unique_days = df_early[days_col].unique()
+        knots = np.quantile(unique_days, [0.25, 0.5, 0.75])
+        time_spline = f"patsy.bs({days_col}, knots={tuple(knots)}, degree={time_degree})"
+
+    formula = f"{body_weight_col} ~ C(retention_group) * {time_spline}"
+    if adjust_for_covariates:
+        available_covs = [c for c in ["age", "sex_f", "baseline_bmi"] if c in df_early.columns]
+        if available_covs:
+            cov_terms = [f"C({c})" if c == "sex_f" else c for c in available_covs]
+            formula += " + " + " + ".join(cov_terms)
+
+    print("\n" + "-" * 80)
+    print(f"INFORMATIVE DROPOUT CHECK: EARLY DROPOUTS vs. RETAINERS (0-{retention_threshold_days}d, {body_weight_col})")
+    print("-" * 80)
+    print(f"Retainers (>={retention_threshold_days}d):     n = {n_ret} patients")
+    print(f"Early Dropouts (<{retention_threshold_days}d): n = {n_drop} patients")
+    print(f"Formula:      {formula}")
+
+    # 4. Fit LMM with random slope (RI+RS, time scaled to 30-day months) -> RI fallback
+    df_early["_re_time_months"] = df_early[days_col] / 30.0
+    re_structure = "RI+RS"
+    rs_fallback_reason = "None (RI+RS converged cleanly)"
+    try:
+        model = smf.mixedlm(
+            formula,
+            data=df_early,
+            groups=df_early[patient_id_col],
+            re_formula="~_re_time_months",
+        )
+        result = model.fit(method=["powell", "lbfgs"], maxiter=500)
+        is_cov_valid = False
+        diag_reasons = []
+        if not result.converged:
+            diag_reasons.append("Powell+L-BFGS optimizer did not converge within maxiter=500")
+        try:
+            cov = result.cov_params()
+            eigs = np.linalg.eigvals(cov)
+            min_eig = float(np.min(np.real(eigs)))
+            has_nan_bse = bool(np.any(np.isnan(result.bse)))
+            if min_eig <= 0:
+                diag_reasons.append(f"non-positive-definite covariance (min eigenvalue = {min_eig:.2e})")
+            if has_nan_bse:
+                diag_reasons.append("NaN standard errors")
+            if hasattr(result, "cov_re") and result.cov_re is not None and result.cov_re.shape[0] >= 2:
+                slope_var = float(np.asarray(result.cov_re, dtype=float)[1, 1])
+                if slope_var < 1e-8:
+                    diag_reasons.append(f"boundary random-slope variance ({slope_var:.2e})")
+            if min_eig > 0 and not has_nan_bse:
+                is_cov_valid = True
+        except Exception as cov_e:
+            diag_reasons.append(f"covariance inspection failed ({cov_e})")
+            is_cov_valid = False
+        if not result.converged or not is_cov_valid:
+            re_structure = "RI"
+            rs_fallback_reason = "; ".join(diag_reasons) if diag_reasons else "singular/non-positive-definite covariance"
+            print(f"  ⚠️ Random slope model rejected ({rs_fallback_reason}). Falling back to random intercept only (RI)...")
+            model = smf.mixedlm(formula, data=df_early, groups=df_early[patient_id_col], re_formula="~1")
+            result = model.fit(method=["powell", "lbfgs"], maxiter=500)
+    except Exception as e:
+        re_structure = "RI"
+        rs_fallback_reason = f"optimizer exception: {e}"
+        print(f"  Note: Random slope optimization encountered: {e}. Falling back to random intercept only (RI)...")
+        model = smf.mixedlm(formula, data=df_early, groups=df_early[patient_id_col], re_formula="~1")
+        result = model.fit(method=["powell", "lbfgs"], maxiter=500)
+
+    result.random_effects_structure = re_structure
+    result.rs_fallback_reason = rs_fallback_reason
+    re_desc = "RI+RS (Random Intercept + Slope)" if re_structure == "RI+RS" else "RI (Random Intercept Only)"
+    print(f"  ✓ Model Structure: {re_desc} | Converged: {result.converged}")
+
+    # 5. Wald tests for interaction (trajectory shape difference) and main effect (baseline difference)
+    param_names = result.params.index.tolist()
+    inter_terms = [p for p in param_names if ":" in p and "patsy.bs" in p]
+    main_terms = [p for p in param_names if "retention_group" in p and ":" not in p]
+
+    if inter_terms:
+        w_int = result.wald_test(inter_terms)
+        chi2_int, df_int, p_int = float(np.squeeze(w_int.statistic)), len(inter_terms), float(w_int.pvalue)
+    else:
+        chi2_int, df_int, p_int = np.nan, 0, np.nan
+
+    if main_terms:
+        w_main = result.wald_test(main_terms)
+        chi2_main, df_main, p_main = float(np.squeeze(w_main.statistic)), len(main_terms), float(w_main.pvalue)
+    else:
+        chi2_main, df_main, p_main = np.nan, 0, np.nan
+
+    p_int_str = "< 0.0001" if p_int < 0.0001 else f"= {p_int:.4f}"
+    p_main_str = "< 0.0001" if p_main < 0.0001 else f"= {p_main:.4f}"
+    print(f"  ✓ Trajectory Shape Difference (Group x Time): Wald Chi2 = {chi2_int:.2f} (df={df_int}), p {p_int_str}")
+    print(f"  ✓ Baseline Difference (Group Main Effect):    Wald Chi2 = {chi2_main:.2f} (df={df_main}), p {p_main_str}")
+
+    # 6. Render clean comparison figure
+    use_pct = (body_weight_col == "weight_loss_pct")
+    max_obs_day = float(df_early[days_col].max())
+    day_ticks = _compute_30day_ticks(max_obs_day, step=30)
+    x_pad = max(2.0, float(day_ticks[-1]) * 0.03)
+    time_grid = np.linspace(df_early[days_col].min(), max_obs_day, 150)
+
+    orig_di = getattr(result.model.data, "design_info", None)
+    cov_fe = None
+    if show_ci and orig_di is not None:
+        try:
+            fe_names = result.fe_params.index.tolist()
+            cov_fe = result.cov_params().loc[fe_names, fe_names].values
+        except Exception:
+            cov_fe = None
+
+    fig, ax = plt.subplots(figsize=figsize)
+    group_specs = [
+        (ret_label, "#1f77b4", n_ret),
+        (drop_label, "#d62728", n_drop),
+    ]
+    any_med = False
+
+    for grp_lbl, grp_col, grp_n in group_specs:
+        pred_df = pd.DataFrame({
+            days_col: time_grid,
+            "retention_group": pd.Categorical([grp_lbl] * len(time_grid), categories=[ret_label, drop_label], ordered=True),
+        })
+        if "age" in result.model.exog_names:
+            pred_df["age"] = df_early["age"].median()
+        if "C(sex_f)[T.1]" in result.model.exog_names or "C(sex_f)[T.1.0]" in result.model.exog_names:
+            pred_df["sex_f"] = 1
+        if "baseline_bmi" in result.model.exog_names:
+            pred_df["baseline_bmi"] = df_early["baseline_bmi"].median()
+
+        preds = np.asarray(result.predict(pred_df))
+        se_pred = None
+        if show_ci and cov_fe is not None and orig_di is not None:
+            try:
+                X = np.asarray(patsy.build_design_matrices([orig_di], pred_df)[0])
+                var_pred = np.sum((X @ cov_fe) * X, axis=1)
+                if np.all(var_pred >= 0) and not np.any(np.isnan(var_pred)):
+                    se_pred = np.sqrt(var_pred)
+            except Exception:
+                se_pred = None
+
+        sub_g = df_early[df_early["retention_group"] == grp_lbl]
+        g_fus = _extract_patient_followup_series(sub_g, patient_id_col, days_col=days_col, true_followup_col=true_followup_col)
+        g_mean_fu = float(g_fus.mean()) if len(g_fus) > 0 else max_obs_day
+        g_med_fu = float(g_fus.median()) if len(g_fus) > 0 else np.nan
+
+        ci_low = preds - 1.96 * se_pred if se_pred is not None else None
+        ci_high = preds + 1.96 * se_pred if se_pred is not None else None
+
+        obs_mask = time_grid <= g_mean_fu
+        ext_mask = time_grid > g_mean_fu
+        x_obs, y_obs = time_grid[obs_mask], preds[obs_mask]
+
+        ax.plot(x_obs, y_obs, color=grp_col, linewidth=2.8, label=f"{grp_lbl} (n={grp_n})", zorder=3)
+        if ci_low is not None and len(x_obs) > 0:
+            ax.fill_between(x_obs, ci_low[obs_mask], ci_high[obs_mask], color=grp_col, alpha=0.18, zorder=2)
+
+        if np.any(ext_mask):
+            x_ext, y_ext = time_grid[ext_mask], preds[ext_mask]
+            if len(x_obs) > 0:
+                x_ext = np.concatenate([[x_obs[-1]], x_ext])
+                y_ext = np.concatenate([[y_obs[-1]], y_ext])
+                ci_l_ext = np.concatenate([[ci_low[obs_mask][-1]], ci_low[ext_mask]]) if ci_low is not None else None
+                ci_h_ext = np.concatenate([[ci_high[obs_mask][-1]], ci_high[ext_mask]]) if ci_high is not None else None
+            else:
+                ci_l_ext = ci_low[ext_mask] if ci_low is not None else None
+                ci_h_ext = ci_high[ext_mask] if ci_high is not None else None
+            ax.plot(x_ext, y_ext, color=grp_col, linewidth=1.8, linestyle="--", alpha=0.75, zorder=3)
+            if ci_l_ext is not None:
+                ax.fill_between(x_ext, ci_l_ext, ci_h_ext, color=grp_col, alpha=0.07, zorder=1)
+
+        if pd.notna(g_med_fu) and (time_grid.min() <= g_med_fu <= time_grid.max()):
+            y_med = float(np.interp(g_med_fu, time_grid, preds))
+            ax.plot(
+                g_med_fu, y_med, marker="o", markersize=6.0, color="#111111",
+                markeredgecolor="#ffffff", markeredgewidth=0.9, linestyle="None", zorder=5,
+            )
+            any_med = True
+
+    if any_med:
+        ax.plot(
+            [], [], marker="o", markersize=6.0, color="#111111",
+            markeredgecolor="#ffffff", markeredgewidth=0.9, linestyle="None",
+            label="Group median follow-up",
+        )
+
+    # Always indicate random-effects structure (RI vs. RI+RS) as a standard legend entry
+    re_legend_lbl = "Random effects: RI+RS" if re_structure == "RI+RS" else "Random effects: RI only"
+    ax.plot([], [], linestyle="None", marker="", label=re_legend_lbl)
+
+    if use_pct:
+        ax.axhline(0, color="#666666", linestyle="-", linewidth=0.8, alpha=0.6)
+        ax.axhline(-5, color="#888888", linestyle="--", linewidth=0.7, alpha=0.5)
+        ax.axhline(-10, color="#888888", linestyle=":", linewidth=0.7, alpha=0.5)
+
+    metric_name = "Percentage weight loss" if use_pct else "Body weight"
+    ylabel = "Predicted weight loss (%)" if use_pct else "Predicted body weight (kg)"
+    p_disp = "p < 0.001" if p_int < 0.001 else f"p = {p_int:.4f}"
+    ax.set_title(
+        f"Informative Dropout Check: {metric_name} (0-{retention_threshold_days}d) {title_suffix}\n"
+        f"Group × Time Spline: Wald χ² = {chi2_int:.2f} (df={df_int}), {p_disp} | Baseline p {p_main_str}".strip(),
+        fontsize=12,
+        fontweight="bold",
+        pad=10,
+    )
+    ax.set_xlabel("Follow-up length (days)", fontsize=11)
+    ax.set_ylabel(ylabel, fontsize=11)
+    ax.set_xticks(day_ticks)
+    ax.set_xlim(-x_pad, float(day_ticks[-1]) + x_pad)
+    ax.legend(loc="upper right", fontsize=9.5)
+    ax.grid(True, linestyle="--", alpha=0.6)
+    plt.tight_layout()
+
+    if output_filepath is not None:
+        _save_publication_figure(
+            fig=fig,
+            dest_path=output_filepath,
+            label="Dropout vs. Retainers Figure",
+            dpi=dpi,
+            save_svg=save_svg,
+        )
+
+    stats_row = {
+        "Outcome": body_weight_col,
+        "Window_Days": retention_threshold_days,
+        "Adjusted": adjust_for_covariates,
+        "Random_Effects": re_structure,
+        "RS_Fallback_Reason": rs_fallback_reason,
+        "N_Retainers": n_ret,
+        "N_Early_Dropouts": n_drop,
+        "N_Measurements": len(df_early),
+        "Interaction_Wald_Chi2": round(chi2_int, 2) if pd.notna(chi2_int) else np.nan,
+        "Interaction_df": df_int,
+        "Interaction_p_value": p_int,
+        "Baseline_Wald_Chi2": round(chi2_main, 2) if pd.notna(chi2_main) else np.nan,
+        "Baseline_df": df_main,
+        "Baseline_p_value": p_main,
+    }
+
+    return {
+        "lmm_result": result,
+        "stats_row": stats_row,
+        "figure": fig,
+        "n_retainers": n_ret,
+        "n_dropouts": n_drop,
+    }
+
+
+def aggregate_trajectories_by_time_bins(
+    trajectory_df: pd.DataFrame,
+    bin_width_days: int = 14,
+    patient_id_col: str = "patient_id",
+    medical_record_id_col: str = "medical_record_id",
+    cluster_col: str = "cluster_id",
+    days_col: str = "days_from_baseline",
+    body_weight_col: str = "weight_kg",
+) -> pd.DataFrame:
+    """
+    Aggregates repeated longitudinal measurements to at most one mean weight per patient
+    per fixed time bin (e.g., 14-day biweekly or 21-day triweekly bins), while preserving
+    each patient's exact Day 0 baseline measurement.
+
+    Scientific Rationale:
+    ---------------------
+    In a random-intercept LMM, patients who self-weigh daily contribute many more rows than
+    patients who weigh infrequently, which can narrow standard errors and inflate Wald
+    chi-square statistics. Downsampling each patient's longitudinal record to 1 averaged
+    observation per bin_width_days equalizes measurement density across patients and tests
+    whether cluster trajectory differences persist independently of weighing frequency.
+
+    Parameters:
+    -----------
+    trajectory_df : pd.DataFrame
+        Longitudinal trajectory DataFrame.
+    bin_width_days : int
+        Width of each post-baseline aggregation bin in days (e.g., 7, 14, or 21).
+        Day 0 is always retained as Bin 0; post-baseline days map to
+        Bin 1 = [1..bin_width_days], Bin 2 = [bin_width_days+1..2*bin_width_days], etc.
+    patient_id_col : str
+        Patient identifier column (default: 'patient_id').
+    medical_record_id_col : str
+        Medical record identifier column (default: 'medical_record_id').
+    cluster_col : str
+        Cluster ID column (default: 'cluster_id').
+    days_col : str
+        Follow-up day column (default: 'days_from_baseline').
+    body_weight_col : str
+        Body weight column in kg (default: 'weight_kg').
+
+    Returns:
+    --------
+    pd.DataFrame:
+        Time-binned trajectory DataFrame preserving all static covariates and untruncated
+        'true_followup_days', ready for fit_trajectory_mixed_model().
+    """
+    if bin_width_days <= 0:
+        raise ValueError(f"bin_width_days must be a positive integer, got {bin_width_days}.")
+
+    required_cols = [medical_record_id_col, cluster_col, days_col, body_weight_col]
+    missing = [c for c in required_cols if c not in trajectory_df.columns]
+    if missing:
+        raise ValueError(f"Missing required columns for time-bin aggregation: {missing}")
+
+    df_tmp = trajectory_df.copy()
+
+    # Keep Day 0 as Bin 0 so baseline intercepts remain exact; bin positive days by bin_width_days
+    df_tmp["_time_bin"] = np.where(
+        df_tmp[days_col] <= 0,
+        0,
+        ((df_tmp[days_col] - 1) // bin_width_days) + 1,
+    ).astype(int)
+
+    # Define aggregation mapping across dynamic outcome columns and static patient metadata
+    group_keys = [c for c in [patient_id_col, medical_record_id_col, cluster_col, "_time_bin"] if c in df_tmp.columns]
+    agg_dict: Dict[str, Any] = {
+        days_col: "mean",
+        body_weight_col: "mean",
+    }
+    if "weight_loss_pct" in df_tmp.columns:
+        agg_dict["weight_loss_pct"] = "mean"
+
+    static_cols = [
+        "true_followup_days",
+        "baseline_weight_measured",
+        "baseline_weight_kg",
+        "baseline_bmi",
+        "age",
+        "sex_f",
+    ]
+    for sc in static_cols:
+        if sc in df_tmp.columns:
+            agg_dict[sc] = "first"
+
+    binned_df = (
+        df_tmp.groupby(group_keys, observed=True, as_index=False)
+        .agg(agg_dict)
+        .drop(columns=["_time_bin"])
+        .sort_values([medical_record_id_col, days_col])
+        .reset_index(drop=True)
+    )
+
+    # Diagnostics comparing measurement density before vs. after binning
+    raw_rows = len(trajectory_df)
+    bin_rows = len(binned_df)
+    pct_reduction = (1.0 - bin_rows / raw_rows) * 100.0 if raw_rows > 0 else 0.0
+    med_before = trajectory_df.groupby(medical_record_id_col).size().median()
+    med_after = binned_df.groupby(medical_record_id_col).size().median()
+
+    print(
+        f"  ✓ Time-Bin Aggregation ({bin_width_days}-day bins): "
+        f"{raw_rows} -> {bin_rows} rows (-{pct_reduction:.1f}%) | "
+        f"Median rows/patient: {med_before:.1f} -> {med_after:.1f} | "
+        f"Unique records preserved: {binned_df[medical_record_id_col].nunique()}"
+    )
+
+    return binned_df
+
+
+def run_lmm_sensitivity_analyses(
+    source_db_path: str = "../p1_dbs/pnk_db2_p1_in_2025.sqlite",
+    labels_db_path: Optional[str] = None,
+    output_dir: str = "../p1_outputs/cluster_modeling",
+    sensitivity_subdir: str = "lmm_sensitivity",
+    cluster_table: str = "jaccard_gower_cluster_labels",
+    measurements_table: str = "measurements_p1",
+    cohort_table: str = "timetoevent_eb_wgc_compl",
+    distance_config: str = "wgc067_eb033",
+    algorithm: str = "pam",
+    k: int = 5,
+    cutoff_days: Optional[int] = 180,
+    retention_threshold_days: int = 60,
+    bin_width_days: Union[int, List[int], Tuple[int, ...]] = (14, 21),
+    adjust_for_covariates: bool = False,
+    time_degree: int = 2,
+    cluster_config_path: Optional[Union[str, Dict]] = None,
+    ci_bands: bool = True,
+    show_n_in_observation: bool = True,
+    fdr_adjust: bool = True,
+    dpi: int = 600,
+    save_svg: bool = True,
+) -> Dict[str, Any]:
+    """
+    Executes a standalone suite of LMM sensitivity analyses addressing differential follow-up,
+    informative dropout, and irregular measurement availability, saving all figures and a
+    consolidated multi-sheet Excel summary into a dedicated subfolder of output_dir.
+
+    Sensitivity Analyses Executed:
+    ------------------------------
+    1. Measurement Availability & Follow-Up Table (exported to Excel):
+       - Per-cluster and overall Median [IQR] for measurements/patient, weighing interval
+         (days between consecutive measurements), and untruncated follow-up duration, with
+         Kruskal-Wallis tests across clusters.
+    2. Direct Informative Dropout Check (Early Dropouts vs. Retainers):
+       - Compares 0..retention_threshold_days trajectories of patients who dropped out before
+         retention_threshold_days against patients retained >= retention_threshold_days
+         (both weight_kg and weight_loss_pct).
+    3. Subgroup Cluster LMM Refits:
+       - Refits cluster LMMs separately within:
+         (a) Retainers-only (true_followup_days >= retention_threshold_days), and
+         (b) Early-Dropouts-only (true_followup_days < retention_threshold_days),
+         for both absolute body weight (kg) and percentage weight loss (%).
+    4. Time-Binned Measurement Aggregation LMMs:
+       - Aggregates each patient's weigh-ins to 1 mean value per bin_width_days (e.g., 14d
+         and/or 21d bins, keeping Day 0 exact) and refits cluster LMMs for both kg and %.
+
+    Parameters:
+    -----------
+    source_db_path : str
+        SQLite database containing measurements and cohort outcomes.
+    labels_db_path : Optional[str]
+        SQLite database containing cluster assignments (defaults to source_db_path).
+    output_dir : str
+        Primary LMM output directory; sensitivity outputs are placed inside sensitivity_subdir.
+    sensitivity_subdir : str
+        Subfolder name created inside output_dir (default: 'lmm_sensitivity').
+    cluster_table : str
+        SQLite table with cluster labels.
+    measurements_table : str
+        SQLite table with repeated weight measurements.
+    cohort_table : str
+        SQLite table with cohort clinical metadata.
+    distance_config : str
+        Hybrid distance weighting identifier (e.g., 'wgc067_eb033').
+    algorithm : str
+        Clustering algorithm ('pam' or 'hclust_complete').
+    k : int
+        Number of clusters (e.g., 5).
+    cutoff_days : Optional[int]
+        Maximum follow-up days retained for trajectory modeling (e.g., 180 or None).
+    retention_threshold_days : int
+        Cutoff in days separating Early Dropouts (< T) vs. Retainers (>= T) (default: 60).
+    bin_width_days : Union[int, List[int], Tuple[int, ...]]
+        Bin width(s) in days for measurement aggregation LMMs (e.g., 14, 21, or [14, 21]).
+    adjust_for_covariates : bool
+        Whether to adjust sensitivity LMMs for age, sex_f, and baseline_bmi.
+    time_degree : int
+        Quadratic/cubic spline degree (default: 2).
+    cluster_config_path : Optional[Union[str, Dict]]
+        Optional custom cluster labels/colors mapping.
+    ci_bands : bool
+        Whether to render 95% confidence bands on sensitivity trajectory plots.
+    show_n_in_observation : bool
+        Whether to render the monthly 'In observation, n (%)' table under cluster LMM plots.
+    fdr_adjust : bool
+        Whether to apply Benjamini-Hochberg FDR adjustment across multiple-testing families
+        (measurement availability Kruskal-Wallis tests, per-cluster LMM contrasts, dropout vs.
+        retainer comparisons, and sensitivity overview omnibus tests) (default: True).
+
+    Returns:
+    --------
+    Dict[str, Any]:
+        Dictionary containing summary tables, Excel path, subgroup/binned LMM results, and figures.
+    """
+    if labels_db_path is None:
+        labels_db_path = source_db_path
+
+    base_out_dir = _resolve_path(output_dir)
+    sens_dir = os.path.join(base_out_dir, sensitivity_subdir)
+    os.makedirs(sens_dir, exist_ok=True)
+
+    clean_dist = distance_config.replace("hybrid_", "")
+    prefix = f"{algorithm}_{clean_dist}_k{k}"
+    cutoff_tag = f"{cutoff_days}d" if cutoff_days is not None else "full"
+    cutoff_label = f"{cutoff_days}-Day Cutoff" if cutoff_days is not None else "Full Follow-Up"
+    adj_label = "Adjusted" if adjust_for_covariates else "Unadjusted"
+    adj_tag = "adj" if adjust_for_covariates else "unadj"
+
+    bin_widths = [int(bin_width_days)] if isinstance(bin_width_days, (int, np.integer)) else [int(b) for b in bin_width_days]
+
+    print("\n" + "#" * 80)
+    print(f"STARTING LMM SENSITIVITY ANALYSES SUITE: {prefix.upper()} ({cutoff_label}, {adj_label})")
+    print(f"Output Subfolder: {sens_dir}")
+    print("#" * 80)
+
+    # 1. Load trajectory data (with untruncated true_followup_days computed prior to cutoff)
+    trajectory_df, cohort_df = load_and_prepare_trajectory_data(
+        cluster_db_path=labels_db_path,
+        measurements_db_path=source_db_path,
+        cluster_table=cluster_table,
+        measurements_table=measurements_table,
+        cohort_table=cohort_table,
+        weight=distance_config,
+        algorithm=algorithm,
+        k=k,
+        cutoff_days=cutoff_days,
+    )
+
+    figures: Dict[str, plt.Figure] = {}
+    overview_rows: List[Dict[str, Any]] = []
+    contrast_sheets: Dict[str, pd.DataFrame] = {}
+
+    # -------------------------------------------------------------------------
+    # STEP 1: MEASUREMENT AVAILABILITY & FOLLOW-UP DURATION SUMMARY TABLE
+    # -------------------------------------------------------------------------
+    avail_summary_df, patient_metrics_df = compute_measurement_availability_summary(
+        trajectory_df=trajectory_df,
+        cluster_col="cluster_id",
+        patient_id_col="medical_record_id",
+        days_col="days_from_baseline",
+        true_followup_col="true_followup_days",
+        cluster_config_path=cluster_config_path,
+        fdr_adjust=fdr_adjust,
+    )
+
+    # -------------------------------------------------------------------------
+    # STEP 2: DIRECT EARLY DROPOUTS vs. RETAINERS COMPARISON (0..T DAYS)
+    # -------------------------------------------------------------------------
+    dropout_comp_results: Dict[str, Any] = {}
+    dropout_comp_rows: List[Dict[str, Any]] = []
+    for outcome_col, out_tag, out_lbl in [
+        ("weight_kg", "kg", "Absolute kg"),
+        ("weight_loss_pct", "pct", "% Weight Loss"),
+    ]:
+        comp_res = compare_dropout_vs_retainer_trajectories(
+            trajectory_df=trajectory_df,
+            retention_threshold_days=retention_threshold_days,
+            body_weight_col=outcome_col,
+            adjust_for_covariates=adjust_for_covariates,
+            time_degree=time_degree,
+            patient_id_col="medical_record_id",
+            days_col="days_from_baseline",
+            true_followup_col="true_followup_days",
+            output_filepath=os.path.join(
+                sens_dir,
+                f"sens_dropout_vs_retainers_{out_tag}_{prefix}_{retention_threshold_days}d_{adj_tag}.png",
+            ),
+            title_suffix=f"({prefix}, {adj_label}, {out_lbl})",
+            show_ci=ci_bands,
+            dpi=dpi,
+            save_svg=save_svg,
+        )
+        dropout_comp_results[out_tag] = comp_res
+        dropout_comp_rows.append(comp_res["stats_row"])
+        figures[f"dropout_vs_retainers_{out_tag}"] = comp_res["figure"]
+
+    dropout_comp_df = pd.DataFrame(dropout_comp_rows)
+    if fdr_adjust and not dropout_comp_df.empty:
+        dropout_comp_df["Interaction_p_fdr"] = _apply_fdr_bh(dropout_comp_df["Interaction_p_value"].values)
+        dropout_comp_df["Baseline_p_fdr"] = _apply_fdr_bh(dropout_comp_df["Baseline_p_value"].values)
+
+    # Helper to run, log, and plot a cluster LMM sensitivity scenario
+    def _run_cluster_lmm_scenario(
+        sub_df: pd.DataFrame,
+        scenario_key: str,
+        scenario_label: str,
+        file_prefix: str,
+        sheet_prefix: str,
+    ) -> Dict[str, Any]:
+        scenario_out: Dict[str, Any] = {}
+        n_pts = int(sub_df["medical_record_id"].nunique())
+        n_rows = int(len(sub_df))
+
+        for outcome_col, out_tag, out_lbl, is_pct in [
+            ("weight_kg", "kg", "Absolute kg", False),
+            ("weight_loss_pct", "pct", "% Weight Loss", True),
+        ]:
+            print(f"\n>>> Sensitivity Scenario: {scenario_label} | Outcome: {out_lbl} (n={n_pts} pts, {n_rows} rows)")
+            try:
+                lmm_res, df_mod = fit_trajectory_mixed_model(
+                    trajectory_df=sub_df,
+                    body_weight_col=outcome_col,
+                    use_deviation_coding=True,
+                    adjust_for_covariates=adjust_for_covariates,
+                    time_degree=time_degree,
+                )
+                analysis = analyze_trajectory_mixed_model(
+                    lmm_result=lmm_res,
+                    df_model=df_mod,
+                    use_deviation_coding=True,
+                    patient_id_col="medical_record_id",
+                    cluster_config_path=cluster_config_path,
+                    body_weight_col=outcome_col,
+                    fdr_adjust=fdr_adjust,
+                )
+                fig = plot_lmm_predicted_trajectories(
+                    lmm_result=lmm_res,
+                    df_model=df_mod,
+                    output_filepath=os.path.join(
+                        sens_dir,
+                        f"{file_prefix}_{out_tag}_{prefix}_{cutoff_tag}_{adj_tag}.png",
+                    ),
+                    cluster_config_path=cluster_config_path,
+                    title_suffix=f"({scenario_label}, {cutoff_label}, {adj_label}, {out_lbl})",
+                    stats_summary=analysis,
+                    dashing_cutoff="cluster_mean",
+                    show_ci=ci_bands,
+                    use_pct=is_pct,
+                    patient_id_col="medical_record_id",
+                    show_n_in_observation=show_n_in_observation,
+                    fdr_adjust=fdr_adjust,
+                    dpi=dpi,
+                    save_svg=save_svg,
+                )
+
+                omni_t = analysis["omnibus_trajectory"]
+                omni_b = analysis["omnibus_baseline"]
+                re_struct = getattr(lmm_res, "random_effects_structure", analysis.get("random_effects_structure", "RI"))
+                rs_reason = getattr(lmm_res, "rs_fallback_reason", "")
+                overview_rows.append({
+                    "Scenario": scenario_label,
+                    "Outcome": outcome_col,
+                    "Adjusted": adjust_for_covariates,
+                    "Random_Effects": re_struct,
+                    "RS_Fallback_Reason": rs_reason,
+                    "N_Patients": n_pts,
+                    "N_Measurements": n_rows,
+                    "Converged": bool(lmm_res.converged),
+                    "Trajectory_Wald_Chi2": round(omni_t["chi2"], 2) if pd.notna(omni_t["chi2"]) else np.nan,
+                    "Trajectory_df": omni_t["df"],
+                    "Trajectory_p_value": omni_t["p_value"],
+                    "Baseline_Wald_Chi2": round(omni_b["chi2"], 2) if pd.notna(omni_b["chi2"]) else np.nan,
+                    "Baseline_df": omni_b["df"],
+                    "Baseline_p_value": omni_b["p_value"],
+                })
+                sheet_name = f"{sheet_prefix}_{out_tag}"[:31]
+                contrast_sheets[sheet_name] = analysis["cluster_contrasts_df"]
+                figures[f"{scenario_key}_{out_tag}"] = fig
+                scenario_out[out_tag] = {"lmm_result": lmm_res, "analysis": analysis, "figure": fig}
+            except Exception as e:
+                print(f"  ⚠️ Warning: Sensitivity scenario '{scenario_label}' ({outcome_col}) failed: {e}")
+                overview_rows.append({
+                    "Scenario": scenario_label,
+                    "Outcome": outcome_col,
+                    "Adjusted": adjust_for_covariates,
+                    "Random_Effects": "Failed",
+                    "RS_Fallback_Reason": str(e),
+                    "N_Patients": n_pts,
+                    "N_Measurements": n_rows,
+                    "Converged": False,
+                    "Trajectory_Wald_Chi2": np.nan,
+                    "Trajectory_df": np.nan,
+                    "Trajectory_p_value": np.nan,
+                    "Baseline_Wald_Chi2": np.nan,
+                    "Baseline_df": np.nan,
+                    "Baseline_p_value": np.nan,
+                })
+        return scenario_out
+
+    # -------------------------------------------------------------------------
+    # STEP 3: SUBGROUP CLUSTER LMMs (RETAINERS-ONLY & EARLY-DROPOUTS-ONLY)
+    # -------------------------------------------------------------------------
+    retainers_df = trajectory_df[trajectory_df["true_followup_days"] >= retention_threshold_days].copy()
+    dropouts_df = trajectory_df[trajectory_df["true_followup_days"] < retention_threshold_days].copy()
+
+    retainers_res = _run_cluster_lmm_scenario(
+        sub_df=retainers_df,
+        scenario_key=f"retainers_{retention_threshold_days}d",
+        scenario_label=f"Retainers >={retention_threshold_days}d",
+        file_prefix=f"sens_retainers_ge{retention_threshold_days}d_lmm",
+        sheet_prefix=f"Retain_ge{retention_threshold_days}d",
+    )
+    dropouts_res = _run_cluster_lmm_scenario(
+        sub_df=dropouts_df,
+        scenario_key=f"early_dropouts_{retention_threshold_days}d",
+        scenario_label=f"Early Dropouts <{retention_threshold_days}d",
+        file_prefix=f"sens_early_dropouts_lt{retention_threshold_days}d_lmm",
+        sheet_prefix=f"Drop_lt{retention_threshold_days}d",
+    )
+
+    # -------------------------------------------------------------------------
+    # STEP 4: TIME-BINNED AGGREGATED CLUSTER LMMs (e.g., 14-DAY & 21-DAY BINS)
+    # -------------------------------------------------------------------------
+    binned_results: Dict[int, Any] = {}
+    for bw in bin_widths:
+        print("\n" + "-" * 80)
+        print(f"AGGREGATING TRAJECTORIES INTO {bw}-DAY TIME BINS")
+        print("-" * 80)
+        binned_df = aggregate_trajectories_by_time_bins(
+            trajectory_df=trajectory_df,
+            bin_width_days=bw,
+            patient_id_col="patient_id",
+            medical_record_id_col="medical_record_id",
+            cluster_col="cluster_id",
+            days_col="days_from_baseline",
+            body_weight_col="weight_kg",
+        )
+        binned_results[bw] = _run_cluster_lmm_scenario(
+            sub_df=binned_df,
+            scenario_key=f"binned_{bw}d",
+            scenario_label=f"Time-Binned ({bw}d bins)",
+            file_prefix=f"sens_binned_{bw}d_lmm",
+            sheet_prefix=f"Bin_{bw}d",
+        )
+
+    overview_df = pd.DataFrame(overview_rows)
+    if fdr_adjust and not overview_df.empty:
+        overview_df["Trajectory_p_fdr"] = _apply_fdr_bh(overview_df["Trajectory_p_value"].values)
+        overview_df["Baseline_p_fdr"] = _apply_fdr_bh(overview_df["Baseline_p_value"].values)
+
+    # -------------------------------------------------------------------------
+    # STEP 5: EXPORT CONSOLIDATED MULTI-SHEET EXCEL WORKBOOK
+    # -------------------------------------------------------------------------
+    excel_path = os.path.join(sens_dir, f"lmm_sensitivity_summary_{prefix}_{cutoff_tag}_{adj_tag}.xlsx")
+    with pd.ExcelWriter(excel_path, engine="openpyxl") as writer:
+        avail_summary_df.to_excel(writer, sheet_name="Measurement_Availability", index=False)
+        patient_metrics_df.to_excel(writer, sheet_name="Patient_Availability_Raw", index=False)
+        dropout_comp_df.to_excel(writer, sheet_name="Dropout_vs_Retainers", index=False)
+        overview_df.to_excel(writer, sheet_name="LMM_Sensitivity_Overview", index=False)
+        for sh_name, c_df in contrast_sheets.items():
+            c_df.to_excel(writer, sheet_name=sh_name, index=False)
+
+    print("\n" + "=" * 80)
+    print("LMM SENSITIVITY ANALYSES COMPLETED SUCCESSFULLY!")
+    print("=" * 80)
+    print("OVERVIEW OF SUBGROUP & TIME-BINNED CLUSTER LMM OMNIBUS TESTS:")
+    print(overview_df.to_string(index=False))
+    print(f"\n  ✓ Saved Consolidated Excel Workbook: '{excel_path}'")
+    print(f"  ✓ Saved {len(figures)} Sensitivity Figures in: '{sens_dir}'")
+    print("=" * 80 + "\n")
+
+    return {
+        "sensitivity_dir": sens_dir,
+        "excel_path": excel_path,
+        "measurement_availability_df": avail_summary_df,
+        "patient_availability_df": patient_metrics_df,
+        "dropout_vs_retainers_df": dropout_comp_df,
+        "dropout_vs_retainers_results": dropout_comp_results,
+        "sensitivity_overview_df": overview_df,
+        "retainers_results": retainers_res,
+        "early_dropouts_results": dropouts_res,
+        "binned_results": binned_results,
+        "figures": figures,
+    }
+
+
+# =============================================================================
 # CLI TEST EXECUTION
 # =============================================================================
 
@@ -2429,9 +4161,9 @@ if __name__ == "__main__":
         labels_db_path=in_db,
         output_db_path=out_db,
         output_dir=out_dir,
-        distance_config="wgc07_eb03",
+        distance_config="wgc067_eb033",
         algorithm="pam",
-        k=7,
-        cutoff_days=365,
+        k=5,
+        cutoff_days=180,
         save_to_db=True,
     )
