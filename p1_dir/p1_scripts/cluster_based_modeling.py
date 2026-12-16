@@ -73,11 +73,30 @@ from lifelines.statistics import multivariate_logrank_test
 
 # Suppress minor statistical and visualization convergence warnings
 warnings.filterwarnings("ignore")
-plt.style.use("seaborn-v0_8-whitegrid")
 
-# Preserve editable TrueType fonts in vector exports (SVG/PDF) for composite journal figures
-plt.rcParams["svg.fonttype"] = "none"
-plt.rcParams["pdf.fonttype"] = 42
+
+def _apply_publication_style() -> None:
+    """
+    Applies consistent publication-ready Matplotlib defaults for crisp PNG and editable SVG
+    output (Arial sans-serif, real text in SVG, clean spines, subtle gridlines).
+    """
+    plt.style.use("seaborn-v0_8-whitegrid")
+    plt.rcParams.update({
+        "svg.fonttype": "none",          # Keep real editable/hinted text in SVG
+        "pdf.fonttype": 42,              # Embed editable TrueType fonts in PDF
+        "font.family": "sans-serif",
+        "font.sans-serif": ["Arial", "DejaVu Sans"],
+        "axes.spines.top": False,
+        "axes.spines.right": False,
+        "axes.linewidth": 0.9,
+        "xtick.major.width": 0.9,
+        "ytick.major.width": 0.9,
+        "grid.color": "#E2E2E2",
+        "grid.linewidth": 0.75,
+    })
+
+
+_apply_publication_style()
 
 
 def _save_publication_figure(
@@ -111,11 +130,13 @@ def _save_publication_figure(
     """
     resolved = _resolve_path(dest_path)
     os.makedirs(os.path.dirname(os.path.abspath(resolved)), exist_ok=True)
-    fig.savefig(resolved, dpi=dpi, bbox_inches="tight", facecolor="white")
+    fig.savefig(resolved, dpi=dpi, bbox_inches="tight", pad_inches=0.04, facecolor="white")
 
     if save_svg and not resolved.lower().endswith(".svg"):
+        plt.rcParams["svg.fonttype"] = "none"
+        plt.rcParams["pdf.fonttype"] = 42
         svg_path = os.path.splitext(resolved)[0] + ".svg"
-        fig.savefig(svg_path, format="svg", bbox_inches="tight", facecolor="white")
+        fig.savefig(svg_path, format="svg", bbox_inches="tight", pad_inches=0.04, facecolor="white")
         print(f"  ✓ Saved {label} ({dpi} DPI + SVG): '{resolved}'")
     else:
         print(f"  ✓ Saved {label} ({dpi} DPI): '{resolved}'")
@@ -860,12 +881,13 @@ def _plot_trajectory_panel(
     ax.set_title(
         f"{title} (n={n_trajectories})\n"
         f"Avg Δ: {avg_delta:+.1f}{unit_str} | Follow-up Mean: {mean_followup:.0f} d, Med: {median_followup:.0f} d",
-        fontsize=11,
+        fontsize=12.5,
         fontweight="bold",
     )
-    ax.set_xlabel("Days from Baseline", fontsize=10)
-    ax.set_ylabel(ylabel, fontsize=10)
-    ax.legend(loc="upper right", fontsize=8)
+    ax.set_xlabel("Days from Baseline", fontsize=12)
+    ax.set_ylabel(ylabel, fontsize=12)
+    ax.tick_params(axis="both", labelsize=11)
+    ax.legend(loc="upper right", fontsize=10)
     ax.grid(True, linestyle="--", alpha=0.5)
 
     return mean_followup, median_followup, smoothed, sem_smooth_full
@@ -921,6 +943,7 @@ def plot_cluster_spaghetti(
     --------
     plt.Figure: The rendered matplotlib figure object.
     """
+    _apply_publication_style()
     # Ensure weight_loss_pct column exists if use_pct is True
     if use_pct and "weight_loss_pct" not in trajectory_df.columns:
         first_w = (
@@ -992,7 +1015,7 @@ def plot_cluster_spaghetti(
 
     # Final Panel: Overlay of Smoothed Mean Curves
     overlay_ax = axes_flat[len(clusters) + 1]
-    overlay_ax.set_title("Overlay of Smoothed Mean Trajectories", fontsize=13, fontweight="bold")
+    overlay_ax.set_title("Overlay of Smoothed Mean Trajectories", fontsize=13.5, fontweight="bold")
 
     # Reference clinical thresholds on overlay
     if y_col == "weight_loss_pct":
@@ -1114,9 +1137,10 @@ def plot_cluster_spaghetti(
             label="Median Follow-up",
         )
 
-    overlay_ax.set_xlabel("Days from Baseline", fontsize=10)
-    overlay_ax.set_ylabel(ylabel, fontsize=10)
-    overlay_ax.legend(loc="upper right", fontsize=8)
+    overlay_ax.set_xlabel("Days from Baseline", fontsize=12)
+    overlay_ax.set_ylabel(ylabel, fontsize=12)
+    overlay_ax.tick_params(axis="both", labelsize=11)
+    overlay_ax.legend(loc="upper right", fontsize=10)
     overlay_ax.grid(True, linestyle="--", alpha=0.5)
 
     # Apply standardized 30-day (monthly) x-axis grid steps across all active panels
@@ -1170,8 +1194,8 @@ def plot_cluster_spaghetti(
 
         # Panel title & column header layout scaled gracefully to available width
         n_cols_tbl = len(day_ticks)
-        font_hdr = 10.5 if n_empty >= 2 and n_cols_tbl <= 8 else 9.0
-        font_cell = 10.0 if n_empty >= 2 and n_cols_tbl <= 8 else 8.2
+        font_hdr = 12.0 if n_empty >= 2 and n_cols_tbl <= 8 else 10.5
+        font_cell = 11.5 if n_empty >= 2 and n_cols_tbl <= 8 else 9.5
 
         ax_info.text(
             0.02,
@@ -1242,7 +1266,7 @@ def plot_cluster_spaghetti(
             spaghetti_note,
             ha="left",
             va="bottom",
-            fontsize=9.2 if n_empty >= 2 else 8.0,
+            fontsize=10.5 if n_empty >= 2 else 9.5,
             fontstyle="italic",
             color="#333333",
             bbox=dict(boxstyle="round,pad=0.4", facecolor="#ffffff", edgecolor="#cccccc", alpha=0.95),
@@ -1257,7 +1281,7 @@ def plot_cluster_spaghetti(
             spaghetti_note.replace("\n", " "),
             ha="center",
             va="bottom",
-            fontsize=9.5,
+            fontsize=11.0,
             fontstyle="italic",
             color="#333333",
             bbox=dict(boxstyle="round,pad=0.35", facecolor="#ffffff", edgecolor="#cccccc", alpha=0.92),
@@ -1266,7 +1290,7 @@ def plot_cluster_spaghetti(
     metric_name = "Percentage Weight Loss" if y_col == "weight_loss_pct" else "Weight Loss"
     fig.suptitle(
         f"{metric_name} trajectories by cluster {title_suffix}".strip(),
-        fontsize=16,
+        fontsize=18,
         fontweight="bold",
     )
     plt.tight_layout(rect=[0, 0.04 if (not show_n_in_observation or n_empty == 0) else 0.02, 1, 0.96])
@@ -1964,6 +1988,7 @@ def plot_lmm_predicted_trajectories(
     --------
     plt.Figure: The rendered matplotlib figure object.
     """
+    _apply_publication_style()
     if use_pct is None:
         endog = getattr(lmm_result.model, "endog_names", "")
         use_pct = (endog == "weight_loss_pct") or ("weight_loss_pct" in str(getattr(lmm_result.model.data, "ynames", "")))
@@ -2031,7 +2056,7 @@ def plot_lmm_predicted_trajectories(
         n_tbl_rows = len(obs_table_df)
         fig_w, fig_h = figsize
         # Allocate proportional vertical height below the main axes so curves are not compressed
-        tbl_height_in = 0.55 + 0.34 * n_tbl_rows
+        tbl_height_in = 0.60 + 0.38 * n_tbl_rows
         fig, (ax, ax_tbl) = plt.subplots(
             2,
             1,
@@ -2282,11 +2307,12 @@ def plot_lmm_predicted_trajectories(
     else:
         full_title = f"LMM-predicted {metric_name} trajectories by cluster {title_suffix}".strip()
 
-    ax.set_title(full_title, fontsize=12.5 if (not use_pct and annotate_statistics) else 13, fontweight="bold", pad=12)
-    ax.set_xlabel("Follow-up length (days)", fontsize=12)
-    ax.set_ylabel(ylabel, fontsize=12)
+    ax.set_title(full_title, fontsize=13.5 if (not use_pct and annotate_statistics) else 14.5, fontweight="bold", pad=12)
+    ax.set_xlabel("Follow-up length (days)", fontsize=13.5)
+    ax.set_ylabel(ylabel, fontsize=13.5)
     ax.set_xticks(day_ticks)
     ax.set_xlim(-x_pad, float(day_ticks[-1]) + x_pad)
+    ax.tick_params(axis="both", labelsize=12)
     ax.tick_params(axis="x", labelbottom=True)
 
     if use_two_col_legend and two_col_rows:
@@ -2294,7 +2320,7 @@ def plot_lmm_predicted_trajectories(
         is_fdr_leg = bool(stats_summary.get("fdr_adjusted", False)) if stats_summary is not None else False
         leg_title = f"Cluster vs. grand mean ({'p_FDR' if is_fdr_leg else 'p'})"
         text_color = plt.rcParams.get("text.color", "#262626")
-        tp = dict(size=10, color=text_color)
+        tp = dict(size=11.5, color=text_color)
 
         def _line_da(col: str) -> DrawingArea:
             da = DrawingArea(20, 10, 0, 0)
@@ -2330,11 +2356,11 @@ def plot_lmm_predicted_trajectories(
         col_base = [TextArea("Baseline", textprops=tp)] + [TextArea(r[2], textprops=tp) for r in two_col_rows]
         col_traj = [TextArea("Trajectory", textprops=tp)] + [TextArea(r[3], textprops=tp) for r in two_col_rows]
 
-        v_hl = VPacker(children=col_hl, align="left", pad=0, sep=4.5)
-        v_base = VPacker(children=col_base, align="left", pad=0, sep=4.5)
-        v_traj = VPacker(children=col_traj, align="left", pad=0, sep=4.5)
+        v_hl = VPacker(children=col_hl, align="left", pad=0, sep=5.0)
+        v_base = VPacker(children=col_base, align="left", pad=0, sep=5.0)
+        v_traj = VPacker(children=col_traj, align="left", pad=0, sep=5.0)
 
-        table_hbox = HPacker(children=[v_hl, v_base, v_traj], align="top", pad=0, sep=12)
+        table_hbox = HPacker(children=[v_hl, v_base, v_traj], align="top", pad=0, sep=14)
 
         footer_rows = []
         if any_median_plotted:
@@ -2369,7 +2395,7 @@ def plot_lmm_predicted_trajectories(
         )
         ax.add_artist(anchored_leg)
     else:
-        ax.legend(title="Cluster vs. grand mean", loc=legend_loc, fontsize=10, frameon=False)
+        ax.legend(title="Cluster vs. grand mean", loc=legend_loc, fontsize=11.5, title_fontsize=12, frameon=False)
     ax.grid(True, linestyle="--", alpha=0.6)
 
     # Informative footnote explaining confidence bands, untruncated mean split, and median markers
@@ -2380,7 +2406,7 @@ def plot_lmm_predicted_trajectories(
         0.025,
         f"{ci_note}Solid lines represent trajectories up to cluster mean follow-up; dashed lines indicate extrapolation beyond mean{med_note}.",
         transform=ax.transAxes,
-        fontsize=8.5,
+        fontsize=10.0,
         fontstyle="italic",
         color="#333333",
         bbox=dict(boxstyle="round,pad=0.35", facecolor="#ffffff", edgecolor="#cccccc", alpha=0.90),
@@ -2401,8 +2427,8 @@ def plot_lmm_predicted_trajectories(
         ax_tbl.set_facecolor("none")
 
         # Adjust cell font size if many monthly columns (e.g., 365-day horizon)
-        cell_fontsize = 8.0 if len(day_ticks) > 8 else 9.5
-        label_fontsize = 9.0 if len(day_ticks) > 8 else 9.8
+        cell_fontsize = 9.5 if len(day_ticks) > 8 else 11.0
+        label_fontsize = 10.5 if len(day_ticks) > 8 else 11.5
 
         # Table header aligned with the left margin of the row labels
         ax_tbl.text(
@@ -2740,6 +2766,7 @@ def plot_cluster_kaplan_meier(
     print("=" * 80)
 
     # 3. Fit KM Curves per cluster and compile summary statistics
+    _apply_publication_style()
     fig, ax = plt.subplots(figsize=figsize)
     summary_rows = []
 
@@ -2796,12 +2823,13 @@ def plot_cluster_kaplan_meier(
     ax.set_title(
         f"Time to achieving 10% weight loss by cluster\n"
         f"Log-Rank Omnibus Test: Chi2 = {logrank_stat:.2f}, p = {p_format}",
-        fontsize=14,
+        fontsize=15,
         fontweight="bold",
     )
-    ax.set_xlabel("Days from Baseline", fontsize=12)
+    ax.set_xlabel("Days from Baseline", fontsize=13.5)
     y_label = "Cumulative Probability of Achieving 10% Weight Loss (%)" if cumulative_event else "Probability of Remaining Without 10% Weight Loss"
-    ax.set_ylabel(y_label, fontsize=12)
+    ax.set_ylabel(y_label, fontsize=13.5)
+    ax.tick_params(axis="both", labelsize=12)
     ax.set_ylim(0, 105 if cumulative_event else 1.05)
 
     # Apply standardized 30-day (monthly) x-axis grid steps
@@ -2811,7 +2839,7 @@ def plot_cluster_kaplan_meier(
     ax.set_xticks(km_ticks)
     ax.set_xlim(-km_x_pad, float(km_ticks[-1]) + km_x_pad)
 
-    ax.legend(title="Clusters", loc="lower right" if cumulative_event else "lower left", fontsize=10)
+    ax.legend(title="Clusters", loc="lower right" if cumulative_event else "lower left", fontsize=11.5, title_fontsize=12)
     ax.grid(True, linestyle="--", alpha=0.5)
     plt.tight_layout()
 
@@ -3532,6 +3560,7 @@ def compare_dropout_vs_retainer_trajectories(
         except Exception:
             cov_fe = None
 
+    _apply_publication_style()
     fig, ax = plt.subplots(figsize=figsize)
     group_specs = [
         (ret_label, "#1f77b4", n_ret),
@@ -3622,15 +3651,16 @@ def compare_dropout_vs_retainer_trajectories(
     ax.set_title(
         f"Informative Dropout Check: {metric_name} (0-{retention_threshold_days}d) {title_suffix}\n"
         f"Group × Time Spline: Wald χ² = {chi2_int:.2f} (df={df_int}), {p_disp} | Baseline p {p_main_str}".strip(),
-        fontsize=12,
+        fontsize=13,
         fontweight="bold",
         pad=10,
     )
-    ax.set_xlabel("Follow-up length (days)", fontsize=11)
-    ax.set_ylabel(ylabel, fontsize=11)
+    ax.set_xlabel("Follow-up length (days)", fontsize=12.5)
+    ax.set_ylabel(ylabel, fontsize=12.5)
+    ax.tick_params(axis="both", labelsize=11.5)
     ax.set_xticks(day_ticks)
     ax.set_xlim(-x_pad, float(day_ticks[-1]) + x_pad)
-    ax.legend(loc="upper right", fontsize=9.5)
+    ax.legend(loc="upper right", fontsize=11)
     ax.grid(True, linestyle="--", alpha=0.6)
     plt.tight_layout()
 

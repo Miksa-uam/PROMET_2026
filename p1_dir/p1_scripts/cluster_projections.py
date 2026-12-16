@@ -92,11 +92,30 @@ except ImportError:
     HAS_UMAP = False
 
 warnings.filterwarnings("ignore")
-plt.style.use("seaborn-v0_8-whitegrid")
 
-# Preserve editable TrueType fonts in vector exports (SVG/PDF) for composite journal figures
-plt.rcParams["svg.fonttype"] = "none"
-plt.rcParams["pdf.fonttype"] = 42
+
+def _apply_publication_style() -> None:
+    """
+    Applies consistent publication-ready Matplotlib defaults for crisp PNG and editable SVG
+    output (Arial sans-serif, real text in SVG, clean spines, subtle gridlines).
+    """
+    plt.style.use("seaborn-v0_8-whitegrid")
+    plt.rcParams.update({
+        "svg.fonttype": "none",          # Keep real editable/hinted text in SVG
+        "pdf.fonttype": 42,              # Embed editable TrueType fonts in PDF
+        "font.family": "sans-serif",
+        "font.sans-serif": ["Arial", "DejaVu Sans"],
+        "axes.spines.top": False,
+        "axes.spines.right": False,
+        "axes.linewidth": 0.9,
+        "xtick.major.width": 0.9,
+        "ytick.major.width": 0.9,
+        "grid.color": "#E2E2E2",
+        "grid.linewidth": 0.75,
+    })
+
+
+_apply_publication_style()
 
 
 def _save_publication_figure(
@@ -113,12 +132,18 @@ def _save_publication_figure(
     """
     resolved = _resolve_path(dest_path)
     os.makedirs(os.path.dirname(os.path.abspath(resolved)), exist_ok=True)
-    save_kwargs: Dict[str, Any] = {"bbox_inches": "tight", "facecolor": "white"}
+    save_kwargs: Dict[str, Any] = {
+        "bbox_inches": "tight",
+        "pad_inches": 0.04,
+        "facecolor": "white",
+    }
     if bbox_extra_artists is not None:
         save_kwargs["bbox_extra_artists"] = bbox_extra_artists
 
     fig.savefig(resolved, dpi=dpi, **save_kwargs)
     if save_svg and not resolved.lower().endswith(".svg"):
+        plt.rcParams["svg.fonttype"] = "none"
+        plt.rcParams["pdf.fonttype"] = 42
         svg_path = os.path.splitext(resolved)[0] + ".svg"
         fig.savefig(svg_path, format="svg", **save_kwargs)
         print(f"  [OK] Saved {label} ({dpi} DPI + SVG): '{resolved}'")
@@ -507,6 +532,7 @@ def plot_cluster_pcoa(
     --------
     plt.Figure: Rendered matplotlib figure.
     """
+    _apply_publication_style()
     cluster_config = load_cluster_config(cluster_config_path)
     clusters = sorted(cluster_labels.unique())
     is_3d = coords.shape[1] >= 3
@@ -564,15 +590,24 @@ def plot_cluster_pcoa(
         ax.set_title(
             f"3D PCoA Ordination of Hybrid Distance Matrix {title_suffix}\n"
             f"3D Explained Variance: {total_var:.1f}% (Axis 1: {var_pct_1:.1f}%, Axis 2: {var_pct_2:.1f}%, Axis 3: {v3:.1f}%)",
-            fontsize=12,
+            fontsize=13.5,
             fontweight="bold",
             pad=15,
         )
-        ax.set_xlabel(f"PCoA Axis 1 ({var_pct_1:.1f}%)", fontsize=10, labelpad=8)
-        ax.set_ylabel(f"PCoA Axis 2 ({var_pct_2:.1f}%)", fontsize=10, labelpad=8)
-        ax.set_zlabel(f"PCoA Axis 3 ({v3:.1f}%)", fontsize=10, labelpad=12)
+        ax.set_xlabel(f"PCoA Axis 1 ({var_pct_1:.1f}%)", fontsize=12, labelpad=8)
+        ax.set_ylabel(f"PCoA Axis 2 ({var_pct_2:.1f}%)", fontsize=12, labelpad=8)
+        ax.set_zlabel(f"PCoA Axis 3 ({v3:.1f}%)", fontsize=12, labelpad=12)
+        ax.tick_params(axis="both", which="major", labelsize=11)
+        ax.tick_params(axis="z", which="major", labelsize=11)
         ax.view_init(elev=25, azim=45)
-        leg = ax.legend(title="Behavioral Cluster", loc="upper right", bbox_to_anchor=(1.25, 1.0), fontsize=9, framealpha=0.9)
+        leg = ax.legend(
+            title="Behavioral Cluster",
+            loc="upper right",
+            bbox_to_anchor=(1.25, 1.0),
+            fontsize=11,
+            title_fontsize=11.5,
+            framealpha=0.9,
+        )
         fig.subplots_adjust(left=0.08, right=0.85, bottom=0.08, top=0.90)
 
     else:
@@ -627,12 +662,13 @@ def plot_cluster_pcoa(
         ax.set_title(
             f"2D PCoA Ordination of Hybrid Distance Matrix {title_suffix}\n"
             f"2D Explained Variance: {total_var:.1f}% (Axis 1: {var_pct_1:.1f}%, Axis 2: {var_pct_2:.1f}%)",
-            fontsize=13,
+            fontsize=14.5,
             fontweight="bold",
         )
-        ax.set_xlabel(f"PCoA Axis 1 ({var_pct_1:.1f}% Variance)", fontsize=11)
-        ax.set_ylabel(f"PCoA Axis 2 ({var_pct_2:.1f}% Variance)", fontsize=11)
-        ax.legend(title="Behavioral Cluster", loc="upper right", fontsize=9, framealpha=0.9)
+        ax.set_xlabel(f"PCoA Axis 1 ({var_pct_1:.1f}% Variance)", fontsize=13)
+        ax.set_ylabel(f"PCoA Axis 2 ({var_pct_2:.1f}% Variance)", fontsize=13)
+        ax.tick_params(axis="both", labelsize=12)
+        ax.legend(title="Behavioral Cluster", loc="upper right", fontsize=11, title_fontsize=11.5, framealpha=0.9)
         ax.grid(True, linestyle="--", alpha=0.5)
         plt.tight_layout()
 
@@ -744,6 +780,7 @@ def plot_cluster_manifold(
     --------
     plt.Figure: Rendered matplotlib figure.
     """
+    _apply_publication_style()
     cluster_config = load_cluster_config(cluster_config_path)
     clusters = sorted(cluster_labels.unique())
     is_3d = coords.shape[1] >= 3
@@ -798,15 +835,24 @@ def plot_cluster_manifold(
 
         ax.set_title(
             f"3D {method_name} manifold embedding of hybrid distance matrix {title_suffix}".strip(),
-            fontsize=12,
+            fontsize=13.5,
             fontweight="bold",
             pad=15,
         )
-        ax.set_xlabel(f"{method_name} Dimension 1", fontsize=10, labelpad=8)
-        ax.set_ylabel(f"{method_name} Dimension 2", fontsize=10, labelpad=8)
-        ax.set_zlabel(f"{method_name} Dimension 3", fontsize=10, labelpad=12)
+        ax.set_xlabel(f"{method_name} Dimension 1", fontsize=12, labelpad=8)
+        ax.set_ylabel(f"{method_name} Dimension 2", fontsize=12, labelpad=8)
+        ax.set_zlabel(f"{method_name} Dimension 3", fontsize=12, labelpad=12)
+        ax.tick_params(axis="both", which="major", labelsize=11)
+        ax.tick_params(axis="z", which="major", labelsize=11)
         ax.view_init(elev=25, azim=45)
-        leg = ax.legend(title="Clusters", loc="upper right", bbox_to_anchor=(1.25, 1.0), fontsize=9, framealpha=0.9)
+        leg = ax.legend(
+            title="Clusters",
+            loc="upper right",
+            bbox_to_anchor=(1.25, 1.0),
+            fontsize=11,
+            title_fontsize=11.5,
+            framealpha=0.9,
+        )
         fig.subplots_adjust(left=0.08, right=0.85, bottom=0.08, top=0.90)
 
     else:
@@ -856,12 +902,13 @@ def plot_cluster_manifold(
 
         ax.set_title(
             f"2D {method_name} Manifold Embedding of Hybrid Distance Matrix {title_suffix}".strip(),
-            fontsize=13,
+            fontsize=14.5,
             fontweight="bold",
         )
-        ax.set_xlabel(f"{method_name} Dimension 1", fontsize=11)
-        ax.set_ylabel(f"{method_name} Dimension 2", fontsize=11)
-        ax.legend(title="Behavioral Cluster", loc="upper right", fontsize=9, framealpha=0.9)
+        ax.set_xlabel(f"{method_name} Dimension 1", fontsize=13)
+        ax.set_ylabel(f"{method_name} Dimension 2", fontsize=13)
+        ax.tick_params(axis="both", labelsize=12)
+        ax.legend(title="Behavioral Cluster", loc="upper right", fontsize=11, title_fontsize=11.5, framealpha=0.9)
         ax.grid(True, linestyle="--", alpha=0.5)
         plt.tight_layout()
 

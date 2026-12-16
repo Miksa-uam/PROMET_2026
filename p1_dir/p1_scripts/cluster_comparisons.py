@@ -117,9 +117,30 @@ from matplotlib.colors import LinearSegmentedColormap
 # Suppress minor visualization warnings
 warnings.filterwarnings("ignore", category=UserWarning)
 
-# Preserve editable TrueType fonts in vector exports (SVG/PDF) for composite journal figures
-plt.rcParams["svg.fonttype"] = "none"
-plt.rcParams["pdf.fonttype"] = 42
+
+def _apply_publication_style() -> None:
+    """
+    Applies consistent publication-ready Matplotlib defaults for crisp PNG and editable SVG
+    output (Arial sans-serif, real text in SVG, clean spines, subtle gridlines).
+    Called after plt.style.use() so style presets do not reset font or SVG settings.
+    """
+    plt.style.use("seaborn-v0_8-whitegrid")
+    plt.rcParams.update({
+        "svg.fonttype": "none",          # Keep real editable/hinted text in SVG
+        "pdf.fonttype": 42,              # Embed editable TrueType fonts in PDF
+        "font.family": "sans-serif",
+        "font.sans-serif": ["Arial", "DejaVu Sans"],
+        "axes.spines.top": False,
+        "axes.spines.right": False,
+        "axes.linewidth": 0.9,
+        "xtick.major.width": 0.9,
+        "ytick.major.width": 0.9,
+        "grid.color": "#E2E2E2",
+        "grid.linewidth": 0.75,
+    })
+
+
+_apply_publication_style()
 
 # Ensure UTF-8 console output on Windows
 if hasattr(sys.stdout, "reconfigure"):
@@ -133,8 +154,7 @@ def _save_publication_figure(
     out_path: str,
     label: str = "Figure",
     dpi: int = 600,
-    save_svg: bool = True,
-) -> str:
+    save_svg: bool = True,) -> str:
     """
     Saves the active matplotlib figure as a 600 DPI PNG (opaque white background) and
     optionally writes a lossless vector SVG copy alongside it, using a Windows-safe
@@ -167,13 +187,13 @@ def _save_publication_figure(
                 except OSError:
                     pass
 
-    _safe_write(resolved, dpi=dpi, bbox_inches="tight", facecolor="white")
+    _safe_write(resolved, dpi=dpi, bbox_inches="tight", pad_inches=0.04, facecolor="white")
     if save_svg and not resolved.lower().endswith(".svg"):
         # Re-assert editable TrueType font mode in case plt.style.use() reset rcParams
         plt.rcParams["svg.fonttype"] = "none"
         plt.rcParams["pdf.fonttype"] = 42
         svg_path = os.path.splitext(resolved)[0] + ".svg"
-        _safe_write(svg_path, format="svg", bbox_inches="tight", facecolor="white")
+        _safe_write(svg_path, format="svg", bbox_inches="tight", pad_inches=0.04, facecolor="white")
         print(f"  ✓ Saved {label} ({dpi} DPI + SVG): '{resolved}'")
     else:
         print(f"  ✓ Saved {label} ({dpi} DPI): '{resolved}'")
@@ -1302,8 +1322,7 @@ def calculate_rest_of_cohort_effects(
     cluster_col: str = "cluster_id",
     alpha: float = 0.05,
     rd_as_percent: bool = True,
-    use_absolute_magnitude: Optional[bool] = None,
-) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    use_absolute_magnitude: Optional[bool] = None,) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """
     Computes pairwise standardized effect sizes and 95% confidence intervals comparing
     each cluster against the remaining cohort (Rest-of-Cohort).
@@ -1897,8 +1916,7 @@ def calculate_cramers_v_ci(
     chi2_val: float,
     n: int,
     k_groups: int,
-    alpha: float = 0.05,
-) -> Tuple[float, float]:
+    alpha: float = 0.05,) -> Tuple[float, float]:
     """
     Computes exact 95% Confidence Interval for Cramér's V in a 2 x K contingency table
     via non-central Chi-square distribution inversion (Smithson 2003, Steiger 2004).
@@ -1977,8 +1995,7 @@ def calculate_cramers_v_ci(
 def calculate_cohens_f_ci(
     all_vals: np.ndarray,
     valid_groups: List[np.ndarray],
-    alpha: float = 0.05,
-) -> Tuple[float, float]:
+    alpha: float = 0.05,) -> Tuple[float, float]:
     """
     Computes exact 95% Confidence Interval for Cohen's f in a one-way multi-group comparison
     via non-central F distribution inversion (Steiger 2004, Kelley 2007).
@@ -2313,8 +2330,7 @@ def cluster_continuous_distributions(
     xlabel: Optional[str] = None,
     variable_configs: Optional[Dict[str, Dict[str, Any]]] = None,
     dpi: int = 600,
-    save_svg: bool = True,
-) -> None:
+    save_svg: bool = True,) -> None:
     """
     Generates horizontal/split violin plots for continuous variables comparing each cluster to the entire cohort.
     """
@@ -2372,10 +2388,9 @@ def _plot_single_violin(
     ylabel: Optional[str] = None,
     xlabel: Optional[str] = None,
     dpi: int = 600,
-    save_svg: bool = True,
-) -> None:
+    save_svg: bool = True,) -> None:
     """Internal renderer for a single multi-cluster split violin figure."""
-    plt.style.use("seaborn-v0_8-whitegrid")
+    _apply_publication_style()
     clusters = sorted([c for c in cluster_df[cluster_col].unique() if c != -1])
     n_clusters = len(clusters)
 
@@ -2431,7 +2446,7 @@ def _plot_single_violin(
         bbox_to_anchor=(1.02, 1.0),
         frameon=True,
         fancybox=True,
-        fontsize=13,
+        fontsize=14,
         edgecolor="gray",
     )
 
@@ -2439,9 +2454,9 @@ def _plot_single_violin(
     plot_title = title.format(variable=nice_name) if title else f"Distribution of {nice_name} by Cluster"
     plot_ylabel = ylabel.format(variable=nice_name) if ylabel else nice_name
 
-    ax.set_ylabel(plot_ylabel, fontsize=16)
+    ax.set_ylabel(plot_ylabel, fontsize=17)
     ax.set_xlabel("")
-    ax.tick_params(labelsize=12)
+    ax.tick_params(labelsize=13.5)
     ax.set_xticklabels([])
 
     fig_w, _ = fig.get_size_inches()
@@ -2457,7 +2472,7 @@ def _plot_single_violin(
             f"Median: {row['cluster_median']:.1f}",
             ha="center",
             va="center",
-            fontsize=12,
+            fontsize=13.5,
             bbox=dict(boxstyle="round,pad=0.3", facecolor="white", alpha=0.8, edgecolor="gray"),
         )
 
@@ -2476,7 +2491,7 @@ def _plot_single_violin(
             p_txt = f"p={row['p_raw']:.3f}"
             if row["p_fdr"] is not None and pd.notna(row["p_fdr"]):
                 p_txt += f"\np(FDR)={row['p_fdr']:.3f}"
-            fig.text(x_fig, 0.14, p_txt, ha="center", va="top", fontsize=11, style="italic")
+            fig.text(x_fig, 0.14, p_txt, ha="center", va="top", fontsize=12.5, style="italic")
 
         # Cluster labels at bottom
         fig.text(
@@ -2485,7 +2500,7 @@ def _plot_single_violin(
             f"{row['cluster_label']}\n(n={row['cluster_n']})",
             ha="right",
             va="top",
-            fontsize=14,
+            fontsize=15,
             rotation=45,
         )
 
@@ -2497,7 +2512,7 @@ def _plot_single_violin(
         pop_box,
         ha="left",
         va="center",
-        fontsize=13,
+        fontsize=14,
         bbox=dict(boxstyle="round", facecolor="white", alpha=0.8, edgecolor="gray"),
     )
 
@@ -2508,11 +2523,11 @@ def _plot_single_violin(
         sig_legend,
         ha="left",
         va="center",
-        fontsize=13,
+        fontsize=14,
         bbox=dict(boxstyle="round", facecolor="white", alpha=0.8, edgecolor="gray"),
     )
 
-    fig.suptitle(plot_title, fontsize=19, weight="bold", y=0.96)
+    fig.suptitle(plot_title, fontsize=20, weight="bold", y=0.96)
     out_file = os.path.join(output_dir, f"{variable}_violin.png")
     _save_publication_figure(out_file, label="Violin Plot", dpi=dpi, save_svg=save_svg)
     plt.close()
@@ -2538,8 +2553,7 @@ def cluster_categorical_distributions(
     legend_labels: Optional[Dict[str, str]] = None,
     variable_configs: Optional[Dict[str, Dict[str, Any]]] = None,
     dpi: int = 600,
-    save_svg: bool = True,
-) -> None:
+    save_svg: bool = True,) -> None:
     """
     Generates 100% stacked bar charts for binary/categorical variables comparing clusters to the cohort.
     """
@@ -2600,10 +2614,9 @@ def _plot_single_stacked_bar(
     xlabel: Optional[str] = None,
     legend_labels: Optional[Dict[str, str]] = None,
     dpi: int = 600,
-    save_svg: bool = True,
-) -> None:
+    save_svg: bool = True,) -> None:
     """Internal renderer for a single stacked bar figure."""
-    plt.style.use("seaborn-v0_8-whitegrid")
+    _apply_publication_style()
     clusters = sorted([c for c in cluster_df[cluster_col].unique() if c != -1])
 
     # Population benchmark row
@@ -2676,14 +2689,15 @@ def _plot_single_stacked_bar(
     nice_name = get_nice_name(variable, name_map)
     plot_title = title.format(variable=nice_name) if title else f"Prevalence of {nice_name} by Cluster"
     plot_ylabel = ylabel if ylabel else "Percentage (%)"
-    ax.set_ylabel(plot_ylabel, fontsize=16)
+    ax.set_ylabel(plot_ylabel, fontsize=17)
+    ax.tick_params(axis="y", labelsize=13.5)
 
     ax.legend(
         loc="upper left",
         bbox_to_anchor=(1.02, 1.0),
         frameon=True,
         fancybox=True,
-        fontsize=13,
+        fontsize=14,
         edgecolor="gray",
     )
 
@@ -2700,7 +2714,7 @@ def _plot_single_stacked_bar(
             f"{row['n_0']} ({row['prop_0']:.1f}%)",
             ha="center",
             va="center",
-            fontsize=12,
+            fontsize=13.5,
             bbox=dict(boxstyle="round,pad=0.3", facecolor=NOT_ACHIEVED_COLOR, alpha=0.7, edgecolor="gray"),
         )
         # Bottom box: present (class 1)
@@ -2710,7 +2724,7 @@ def _plot_single_stacked_bar(
             f"{row['n_1']} ({row['prop_1']:.1f}%)",
             ha="center",
             va="center",
-            fontsize=12,
+            fontsize=13.5,
             bbox=dict(boxstyle="round,pad=0.3", facecolor=ACHIEVED_COLOR, alpha=0.7, edgecolor="gray"),
         )
 
@@ -2719,7 +2733,7 @@ def _plot_single_stacked_bar(
             p_txt = f"p={row['p_raw']:.3f}"
             if row["p_fdr"] is not None and pd.notna(row["p_fdr"]):
                 p_txt += f"\np(FDR)={row['p_fdr']:.3f}"
-            fig.text(x_fig, 0.17, p_txt, ha="center", va="top", fontsize=11, style="italic")
+            fig.text(x_fig, 0.17, p_txt, ha="center", va="top", fontsize=12.5, style="italic")
 
         # Cluster label
         fig.text(
@@ -2728,7 +2742,7 @@ def _plot_single_stacked_bar(
             f"{row['group']}\n(n={row['n_total']})",
             ha="right",
             va="top",
-            fontsize=14,
+            fontsize=15,
             rotation=45,
         )
 
@@ -2739,7 +2753,7 @@ def _plot_single_stacked_bar(
         f"- - - - Cohort Average\n        ({pop_pct_1:.1f}%)",
         ha="left",
         va="center",
-        fontsize=13,
+        fontsize=14,
         bbox=dict(boxstyle="round", facecolor="white", alpha=0.8, edgecolor="gray"),
     )
     fig.text(
@@ -2748,11 +2762,11 @@ def _plot_single_stacked_bar(
         "Significance:\n*  p < 0.05 (raw)\n** p < 0.05 (FDR)",
         ha="left",
         va="center",
-        fontsize=13,
+        fontsize=14,
         bbox=dict(boxstyle="round", facecolor="white", alpha=0.8, edgecolor="gray"),
     )
 
-    fig.suptitle(plot_title, fontsize=19, weight="bold", y=0.96)
+    fig.suptitle(plot_title, fontsize=20, weight="bold", y=0.96)
     out_file = os.path.join(output_dir, f"{variable}_stacked_bar.png")
     _save_publication_figure(out_file, label="Stacked Bar Plot", dpi=dpi, save_svg=save_svg)
     plt.close()
@@ -2788,8 +2802,7 @@ def plot_cluster_lollipop(
     effects_cont: Optional[pd.DataFrame] = None,
     effects_cat: Optional[pd.DataFrame] = None,
     dpi: int = 600,
-    save_svg: bool = True,
-) -> None:
+    save_svg: bool = True,) -> None:
     """
     Generates a unified publication-ready multi-variable lollipop/forest plot comparing each cluster
     to the remaining cohort (Rest-of-Cohort).
@@ -2967,7 +2980,7 @@ def plot_cluster_lollipop(
             use_absolute_magnitude=use_absolute_magnitude,
         )
 
-    plt.style.use("seaborn-v0_8-whitegrid")
+    _apply_publication_style()
 
     # Helper function to render a single lollipop panel
     def _render_panel(
@@ -3040,7 +3053,7 @@ def plot_cluster_lollipop(
                     else:
                         x_txt = val + offset if val >= 0 else val - offset
                     align = "left" if val >= 0 else "right"
-                    ax.text(x_txt, y_coord, sig_str, ha=align, va="center", fontsize=14, weight="bold", zorder=6)
+                    ax.text(x_txt, y_coord, sig_str, ha=align, va="center", fontsize=15, weight="bold", zorder=6)
 
             y_ticks.append(float(np.mean(y_range)))
             # Clean display label: remove redundant '(y/n)'
@@ -3053,10 +3066,11 @@ def plot_cluster_lollipop(
                 ax.axhline(y=y_pos - 0.4, color="#E0E0E0", linestyle="--", linewidth=0.8)
 
         ax.set_yticks(y_ticks)
-        ax.set_yticklabels(y_labels, fontsize=13)
+        ax.set_yticklabels(y_labels, fontsize=14.5)
+        ax.tick_params(axis="x", labelsize=13)
         ax.invert_yaxis()
-        ax.set_title(panel_title, fontsize=13, weight="bold", loc="left", pad=10)
-        ax.set_xlabel(panel_xlabel, fontsize=12, labelpad=8)
+        ax.set_title(panel_title, fontsize=14.5, weight="bold", loc="left", pad=10)
+        ax.set_xlabel(panel_xlabel, fontsize=14, labelpad=8)
         ax.grid(True, axis="x", linestyle="--", alpha=0.5)
         return xlim_val
 
@@ -3101,7 +3115,7 @@ def plot_cluster_lollipop(
 
         legend_ax = ax_top
         fig_title = title if title else "Cluster-wise deviations from the rest of the cohort"
-        fig.suptitle(fig_title, fontsize=16, weight="bold", y=0.995)
+        fig.suptitle(fig_title, fontsize=17.5, weight="bold", y=0.995)
 
     elif has_cont:
         h_top = max(4.5, len(continuous_variables) * len(clusters) * 0.32 + 1.5)
@@ -3115,8 +3129,8 @@ def plot_cluster_lollipop(
             is_percent=False,
         )
         legend_ax = ax
-        fig_title = title if title else "Cluster-wise standardized mean differences from the rest of the cohort",
-        fig.suptitle(fig_title, fontsize=16, weight="bold", y=0.995)
+        fig_title = title if title else "Cluster-wise standardized mean differences from the rest of the cohort"
+        fig.suptitle(fig_title, fontsize=17.5, weight="bold", y=0.995)
 
     else:
         h_bottom = max(4.5, len(categorical_variables) * len(clusters) * 0.32 + 1.5)
@@ -3131,7 +3145,7 @@ def plot_cluster_lollipop(
         )
         legend_ax = ax
         fig_title = title if title else "Cluster-wise risk differences from the rest of the cohort"
-        fig.suptitle(fig_title, fontsize=16, weight="bold", y=0.995)
+        fig.suptitle(fig_title, fontsize=17.5, weight="bold", y=0.995)
 
     # 5. Unified Cluster Legend
     legend_handles = [
@@ -3144,8 +3158,8 @@ def plot_cluster_lollipop(
         loc="upper left",
         bbox_to_anchor=(1.02, 1.0),
         title="Clusters",
-        fontsize=12,
-        title_fontsize=13,
+        fontsize=13.5,
+        title_fontsize=14.5,
         frameon=True,
         fancybox=True,
         edgecolor="gray",
@@ -3161,7 +3175,7 @@ def plot_cluster_lollipop(
         transform=legend_ax.transAxes,
         ha="left",
         va="center",
-        fontsize=11,
+        fontsize=12.5,
         bbox=dict(boxstyle="round,pad=0.5", facecolor="#F8F9FA", alpha=0.9, edgecolor="#CCCCCC"),
     )
 
@@ -3328,6 +3342,7 @@ def plot_cluster_heatmap(
     n_cols = len(ordered_cols)
     n_rows = len(variables)
 
+    _apply_publication_style()
     fig, axes = plt.subplots(
         1, n_cols,
         figsize=(max(12, n_cols * 1.8), max(8, n_rows * 0.65)),
@@ -3349,15 +3364,15 @@ def plot_cluster_heatmap(
 
         for i in range(n_rows):
             cell_txt = text_matrix.iloc[i, j]
-            ax.text(0, i, cell_txt if pd.notna(cell_txt) else "", ha="center", va="center", fontsize=11, weight="normal")
+            ax.text(0, i, cell_txt if pd.notna(cell_txt) else "", ha="center", va="center", fontsize=12.5, weight="normal")
 
-        ax.set_xlabel(c_label, fontsize=14, rotation=45, ha="right")
+        ax.set_xlabel(c_label, fontsize=15, rotation=45, ha="right")
         ax.set_xticks([])
         ax.set_yticks(range(n_rows))
         ax.tick_params(axis="both", length=0)
 
         if j == 0:
-            ax.set_yticklabels(row_labels, fontsize=13)
+            ax.set_yticklabels(row_labels, fontsize=14.5)
         else:
             ax.set_yticklabels([])
 
@@ -3368,7 +3383,7 @@ def plot_cluster_heatmap(
         ax.grid(False)
 
     plot_title = title if title else "Weight gain cause and eating behavior profiles across clusters"
-    fig.suptitle(plot_title, fontsize=18, weight="bold", y=0.98)
+    fig.suptitle(plot_title, fontsize=19, weight="bold", y=0.98)
 
     out_path = os.path.normpath(os.path.join(output_dir, output_filename))
     _save_publication_figure(out_path, label="Prevalence Heatmap", dpi=dpi, save_svg=save_svg)
@@ -3453,7 +3468,7 @@ def _plot_single_forest(
     save_svg: bool = True,
 ) -> None:
     """Internal renderer for a single forest plot."""
-    plt.style.use("seaborn-v0_8-whitegrid")
+    _apply_publication_style()
     sort_col = "risk_ratio" if plot_type == "RR" else "risk_difference"
     plot_data = risk_df.sort_values(sort_col, ascending=True).reset_index(drop=True)
 
@@ -3500,9 +3515,10 @@ def _plot_single_forest(
 
     labels = [get_cluster_label(cid, cluster_config) for cid in plot_data["cluster_id"]]
     ax.set_yticks(y_pos)
-    ax.set_yticklabels(labels, fontsize=14)
-    ax.set_title(title if title else default_title, fontsize=17, weight="bold", pad=12)
-    ax.set_xlabel(xlabel if xlabel else default_xlabel, fontsize=14)
+    ax.set_yticklabels(labels, fontsize=15)
+    ax.tick_params(axis="x", labelsize=13)
+    ax.set_title(title if title else default_title, fontsize=18, weight="bold", pad=12)
+    ax.set_xlabel(xlabel if xlabel else default_xlabel, fontsize=15)
 
     # Right axis with numeric labels
     ax2.set_ylim(ax.get_ylim())
@@ -3516,7 +3532,7 @@ def _plot_single_forest(
         else:
             ci_texts.append(f"RD: {plot_data['risk_difference'].iloc[i]*100:.1f}% [{plot_data['rd_ci_lower'].iloc[i]*100:.1f}%, {plot_data['rd_ci_upper'].iloc[i]*100:.1f}%]")
 
-    ax2.set_yticklabels(ci_texts, fontsize=12, ha="left")
+    ax2.set_yticklabels(ci_texts, fontsize=13.5, ha="left")
     ax2.yaxis.set_label_position("right")
     ax2.yaxis.tick_right()
     ax2.set_xticks([])
@@ -3557,6 +3573,7 @@ def plot_cluster_summary_grid(
     viz_df = cluster_df[cluster_df[cluster_col] != -1].copy()
     viz_df["cluster_label"] = viz_df[cluster_col].apply(lambda c: get_cluster_label(c, cluster_config))
 
+    _apply_publication_style()
     fig, axes = plt.subplots(3, 2, figsize=(16, 18))
     axes = axes.flatten()
 
@@ -3564,62 +3581,68 @@ def plot_cluster_summary_grid(
     ax = axes[0]
     counts = viz_df["cluster_label"].value_counts().reindex(ordered_labels)
     sns.barplot(x=counts.index, y=counts.values, ax=ax, order=ordered_labels, palette=DEFAULT_PALETTE)
-    ax.set_title("A. Cluster Patient Distribution", fontsize=15, weight="bold")
-    ax.set_ylabel("Patient Count (n)", fontsize=13)
+    ax.set_title("A. Cluster Patient Distribution", fontsize=16, weight="bold")
+    ax.set_ylabel("Patient Count (n)", fontsize=14.5)
     ax.set_xlabel("")
-    ax.tick_params(axis="x", rotation=30)
+    ax.tick_params(axis="x", rotation=30, labelsize=12.5)
+    ax.tick_params(axis="y", labelsize=12.5)
     for i, cnt in enumerate(counts):
         if pd.notna(cnt):
-            ax.text(i, cnt + 1, str(int(cnt)), ha="center", va="bottom", fontsize=12, weight="bold")
+            ax.text(i, cnt + 1, str(int(cnt)), ha="center", va="bottom", fontsize=13.5, weight="bold")
 
     # 2. Female Sex Distribution
     ax = axes[1]
     if "sex_f" in viz_df.columns:
         crosstab = pd.crosstab(viz_df["cluster_label"], viz_df["sex_f"]).reindex(ordered_labels)
         crosstab.plot(kind="bar", stacked=True, ax=ax, color=["#4361EE", "#EC5B57"], alpha=0.85)
-        ax.set_title("B. Sex Distribution by Cluster", fontsize=15, weight="bold")
-        ax.set_ylabel("Patient Count (n)", fontsize=13)
+        ax.set_title("B. Sex Distribution by Cluster", fontsize=16, weight="bold")
+        ax.set_ylabel("Patient Count (n)", fontsize=14.5)
         ax.set_xlabel("")
-        ax.tick_params(axis="x", rotation=30)
-        ax.legend(["Male", "Female"], loc="upper right")
+        ax.tick_params(axis="x", rotation=30, labelsize=12.5)
+        ax.tick_params(axis="y", labelsize=12.5)
+        ax.legend(["Male", "Female"], loc="upper right", fontsize=12)
 
     # 3. Age Boxplot
     ax = axes[2]
     if "age" in viz_df.columns:
         sns.boxplot(data=viz_df, x="cluster_label", y="age", order=ordered_labels, ax=ax, palette=DEFAULT_PALETTE)
-        ax.set_title("C. Patient Age (years) by Cluster", fontsize=15, weight="bold")
-        ax.set_ylabel("Age (years)", fontsize=13)
+        ax.set_title("C. Patient Age (years) by Cluster", fontsize=16, weight="bold")
+        ax.set_ylabel("Age (years)", fontsize=14.5)
         ax.set_xlabel("")
-        ax.tick_params(axis="x", rotation=30)
+        ax.tick_params(axis="x", rotation=30, labelsize=12.5)
+        ax.tick_params(axis="y", labelsize=12.5)
 
     # 4. Baseline BMI Boxplot
     ax = axes[3]
     if "baseline_bmi" in viz_df.columns:
         sns.boxplot(data=viz_df, x="cluster_label", y="baseline_bmi", order=ordered_labels, ax=ax, palette=DEFAULT_PALETTE)
-        ax.set_title("D. Baseline BMI (kg/m²) by Cluster", fontsize=15, weight="bold")
-        ax.set_ylabel("Baseline BMI (kg/m²)", fontsize=13)
+        ax.set_title("D. Baseline BMI (kg/m²) by Cluster", fontsize=16, weight="bold")
+        ax.set_ylabel("Baseline BMI (kg/m²)", fontsize=14.5)
         ax.set_xlabel("")
-        ax.tick_params(axis="x", rotation=30)
+        ax.tick_params(axis="x", rotation=30, labelsize=12.5)
+        ax.tick_params(axis="y", labelsize=12.5)
 
     # 5. Follow-up Days Boxplot
     ax = axes[4]
     if "total_followup_days" in viz_df.columns:
         sns.boxplot(data=viz_df, x="cluster_label", y="total_followup_days", order=ordered_labels, ax=ax, palette=DEFAULT_PALETTE)
-        ax.set_title("E. Total Follow-up Duration (days) by Cluster", fontsize=15, weight="bold")
-        ax.set_ylabel("Follow-up Length (days)", fontsize=13)
+        ax.set_title("E. Total Follow-up Duration (days) by Cluster", fontsize=16, weight="bold")
+        ax.set_ylabel("Follow-up Length (days)", fontsize=14.5)
         ax.set_xlabel("")
-        ax.tick_params(axis="x", rotation=30)
+        ax.tick_params(axis="x", rotation=30, labelsize=12.5)
+        ax.tick_params(axis="y", labelsize=12.5)
 
     # 6. Total Weight Loss % Boxplot
     ax = axes[5]
     if "total_wl_%" in viz_df.columns:
         sns.boxplot(data=viz_df, x="cluster_label", y="total_wl_%", order=ordered_labels, ax=ax, palette=DEFAULT_PALETTE)
-        ax.set_title("F. Total Weight Loss (%) by Cluster", fontsize=15, weight="bold")
-        ax.set_ylabel("Total Weight Loss (%)", fontsize=13)
+        ax.set_title("F. Total Weight Loss (%) by Cluster", fontsize=16, weight="bold")
+        ax.set_ylabel("Total Weight Loss (%)", fontsize=14.5)
         ax.set_xlabel("")
-        ax.tick_params(axis="x", rotation=30)
+        ax.tick_params(axis="x", rotation=30, labelsize=12.5)
+        ax.tick_params(axis="y", labelsize=12.5)
 
-    fig.suptitle("Clinical Phenotype Summary Across Clusters", fontsize=19, weight="bold", y=0.99)
+    fig.suptitle("Clinical Phenotype Summary Across Clusters", fontsize=20, weight="bold", y=0.99)
     plt.tight_layout()
     out_file = _resolve_path(output_filepath)
     _save_publication_figure(out_file, label="Clinical Summary Figure", dpi=dpi, save_svg=save_svg)

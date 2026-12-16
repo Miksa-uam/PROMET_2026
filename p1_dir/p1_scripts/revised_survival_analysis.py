@@ -55,6 +55,29 @@ from lifelines import KaplanMeierFitter, AalenJohansenFitter, CoxPHFitter
 from lifelines.statistics import logrank_test
 from lifelines.plotting import add_at_risk_counts
 
+
+def _apply_publication_style():
+    """
+    Configures Matplotlib defaults for crisp, editable SVG exports (Affinity / JMIR 1200 px).
+    Preserves real Arial text in SVGs, removes top/right spines, and keeps subtle gridlines.
+    """
+    plt.rcParams.update({
+        "svg.fonttype": "none",          # Keep real editable/hinted text in SVG
+        "pdf.fonttype": 42,              # Embed editable TrueType fonts in PDF
+        "font.family": "sans-serif",
+        "font.sans-serif": ["Arial", "DejaVu Sans"],
+        "axes.spines.top": False,
+        "axes.spines.right": False,
+        "axes.linewidth": 0.9,
+        "xtick.major.width": 0.9,
+        "ytick.major.width": 0.9,
+        "grid.color": "#E2E2E2",
+        "grid.linewidth": 0.75,
+    })
+
+
+_apply_publication_style()
+
 # Publication configuration
 PUBLICATION_NAMES = {
     "emotional_eating_yn": "Emotional eating (yes/no)",
@@ -253,8 +276,8 @@ def add_clean_colored_at_risk_table(ax, durations_list, colors, xticks):
         xticks (list of int): Time points where active counts are evaluated.
     """
     y_header = -0.15
-    y_row0 = -0.21
-    y_row1 = -0.27
+    y_row0 = -0.22
+    y_row1 = -0.29
     
     line_x0 = -0.09
     line_x1 = -0.04
@@ -262,17 +285,17 @@ def add_clean_colored_at_risk_table(ax, durations_list, colors, xticks):
     # 1. Header 'At risk' aligned above the line indicators
     ax.text(
         line_x0, y_header, "At risk", transform=ax.transAxes,
-        ha="left", va="center", fontsize=9.5, fontweight="bold", clip_on=False
+        ha="left", va="center", fontsize=11.5, fontweight="bold", clip_on=False
     )
     
     # 2. Strata colored line indicators matching curves and legend
     ax.plot(
         [line_x0, line_x1], [y_row0, y_row0], transform=ax.transAxes,
-        color=colors[0], linewidth=2.5, clip_on=False
+        color=colors[0], linewidth=2.8, clip_on=False
     )
     ax.plot(
         [line_x0, line_x1], [y_row1, y_row1], transform=ax.transAxes,
-        color=colors[1], linewidth=2.5, clip_on=False
+        color=colors[1], linewidth=2.8, clip_on=False
     )
     
     # 3. Numeric counts at each tick mark
@@ -282,11 +305,11 @@ def add_clean_colored_at_risk_table(ax, durations_list, colors, xticks):
         c1 = (durations_list[1] >= tick).sum()
         ax.text(
             tick, y_row0, str(int(c0)), transform=trans_x_data,
-            ha="center", va="center", fontsize=9.5, clip_on=False
+            ha="center", va="center", fontsize=11.5, clip_on=False
         )
         ax.text(
             tick, y_row1, str(int(c1)), transform=trans_x_data,
-            ha="center", va="center", fontsize=9.5, clip_on=False
+            ha="center", va="center", fontsize=11.5, clip_on=False
         )
 
 
@@ -295,8 +318,7 @@ def plot_corrected_kaplan_meier(df_surv, strata_col, strata_label, output_dir, t
     Generates and saves a square, publication-grade Kaplan-Meier plot with proper right-censoring,
     inverted Cumulative Incidence scaling (1 - S(t)), and a clean Numbers-at-Risk table.
     """
-    plt.rcParams["svg.fonttype"] = "none"
-    plt.rcParams["font.family"] = "sans-serif"
+    _apply_publication_style()
     
     max_days = time_horizon_cap if time_horizon_cap is not None else 180
     
@@ -352,27 +374,28 @@ def plot_corrected_kaplan_meier(df_surv, strata_col, strata_label, output_dir, t
     fig, ax = plt.subplots(figsize=(8, 8))
     colors = {0: "blue", 1: "orange"}
     
-    kmf_0.plot_cumulative_density(ax=ax, color=colors[0], linewidth=1.8, ci_alpha=0.12, label=lbl_0_km)
-    kmf_1.plot_cumulative_density(ax=ax, color=colors[1], linewidth=1.8, ci_alpha=0.12, label=lbl_1_km)
+    kmf_0.plot_cumulative_density(ax=ax, color=colors[0], linewidth=2.2, ci_alpha=0.12, label=lbl_0_km)
+    kmf_1.plot_cumulative_density(ax=ax, color=colors[1], linewidth=2.2, ci_alpha=0.12, label=lbl_1_km)
 
     star = "*" if p_val < 0.05 else ""
     ax.text(
         max_days + 1.0, val0_km / 100, f"{val0_km:.1f}%{star}",
-        color=colors[0], va="center", ha="left", fontweight="bold", fontsize=10, clip_on=False
+        color=colors[0], va="center", ha="left", fontweight="bold", fontsize=12, clip_on=False
     )
     ax.text(
         max_days + 1.0, val1_km / 100, f"{val1_km:.1f}%{star}",
-        color=colors[1], va="center", ha="left", fontweight="bold", fontsize=10, clip_on=False
+        color=colors[1], va="center", ha="left", fontweight="bold", fontsize=12, clip_on=False
     )
     
     title_time = f" (0 to {time_horizon_cap} Days)" if time_horizon_cap is not None else ""
     ax.set_title(
-        f"Time to 10% weight loss by {pub_strata_name}\n{p_text}", fontsize=13, # fontweight="bold"
+        f"Time to 10% weight loss by {pub_strata_name}\n{p_text}", fontsize=14, # fontweight="bold"
     )
-    ax.set_xlabel("Days", fontsize=11)
-    ax.set_ylabel("Probability of weight loss target achievement", fontsize=11)
+    ax.set_xlabel("Days", fontsize=13)
+    ax.set_ylabel("Probability of weight loss target achievement", fontsize=13)
+    ax.tick_params(axis="both", labelsize=12)
     ax.grid(True, linestyle="--", alpha=0.6)
-    ax.legend(title=pub_strata_name, loc="upper left", fontsize=10, frameon=True)
+    ax.legend(title=pub_strata_name, loc="upper left", fontsize=11.5, title_fontsize=12, frameon=True)
     ax.set_ylim(0, 1.05)
     
     # Regular 15-day intervals for clean table alignment
@@ -386,15 +409,16 @@ def plot_corrected_kaplan_meier(df_surv, strata_col, strata_label, output_dir, t
     
     add_clean_colored_at_risk_table(ax, [g0["duration"], g1["duration"]], [colors[0], colors[1]], xticks)
     
-    fig.subplots_adjust(left=0.12, right=0.88, top=0.90, bottom=0.20)
+    fig.subplots_adjust(left=0.12, right=0.88, top=0.90, bottom=0.22)
     
     os.makedirs(output_dir, exist_ok=True)
     cap_str = f"_{time_horizon_cap}d" if time_horizon_cap is not None else ""
     svg_path = os.path.join(output_dir, f"km_10perc_wl{cap_str}_by_{file_suffix}.svg")
     png_path = os.path.join(output_dir, f"km_10perc_wl{cap_str}_by_{file_suffix}.png")
     
-    fig.savefig(svg_path, format="svg", bbox_inches="tight")
-    fig.savefig(png_path, format="png", dpi=300, bbox_inches="tight")
+    plt.rcParams["svg.fonttype"] = "none"
+    fig.savefig(svg_path, format="svg", bbox_inches="tight", pad_inches=0.04, facecolor="white")
+    fig.savefig(png_path, format="png", dpi=300, bbox_inches="tight", pad_inches=0.04, facecolor="white")
         
     print(f"  - Saved KM SVG: {svg_path}")
     print(f"  - Saved KM PNG: {png_path}")
@@ -559,8 +583,7 @@ def plot_competing_risks_cif(df_cr, strata_col, strata_label, output_dir, time_h
     Returns:
         dict: Summary statistics including Unadjusted and Adjusted Cause-Specific HRs and p-values.
     """
-    plt.rcParams["svg.fonttype"] = "none"
-    plt.rcParams["font.family"] = "sans-serif"
+    _apply_publication_style()
     
     max_days = time_horizon_cap if time_horizon_cap is not None else 180
     
@@ -616,38 +639,39 @@ def plot_competing_risks_cif(df_cr, strata_col, strata_label, output_dir, time_h
     lbl_0_target = f"{label_0} ({val0:.1f}%)" if not plot_dropout else f"{label_0} (10% WL)"
     lbl_1_target = f"{label_1} ({val1:.1f}%)" if not plot_dropout else f"{label_1} (10% WL)"
 
-    ajf_0.plot(ax=ax, color=colors[0], linewidth=1.8, label=lbl_0_target)
-    ajf_1.plot(ax=ax, color=colors[1], linewidth=1.8, label=lbl_1_target)
+    ajf_0.plot(ax=ax, color=colors[0], linewidth=2.2, label=lbl_0_target)
+    ajf_1.plot(ax=ax, color=colors[1], linewidth=2.2, label=lbl_1_target)
 
     # Annotate final cumulative incidence outside the right plot border
     if not plot_dropout:
         star = "*" if (unadj_p < 0.05 or adj_p < 0.05) else ""
         ax.text(
             max_days + 1.0, val0 / 100, f"{val0:.1f}%{star}",
-            color=colors[0], va="center", ha="left", fontweight="bold", fontsize=10, clip_on=False
+            color=colors[0], va="center", ha="left", fontweight="bold", fontsize=12, clip_on=False
         )
         ax.text(
             max_days + 1.0, val1 / 100, f"{val1:.1f}%{star}",
-            color=colors[1], va="center", ha="left", fontweight="bold", fontsize=10, clip_on=False
+            color=colors[1], va="center", ha="left", fontweight="bold", fontsize=12, clip_on=False
         )
     
     # Event 2: Competing Early Dropout (optional)
     if plot_dropout:
         ajf_drop_0 = AalenJohansenFitter(calculate_variance=True)
         ajf_drop_0.fit(g0["cr_duration"], g0["cr_status"], event_of_interest=2, label=f"{label_0} (Dropout)")
-        ajf_drop_0.plot(ax=ax, color=colors[0], linestyle="--", linewidth=1.5)
+        ajf_drop_0.plot(ax=ax, color=colors[0], linestyle="--", linewidth=1.8)
         
         ajf_drop_1 = AalenJohansenFitter(calculate_variance=True)
         ajf_drop_1.fit(g1["cr_duration"], g1["cr_status"], event_of_interest=2, label=f"{label_1} (Dropout)")
-        ajf_drop_1.plot(ax=ax, color=colors[1], linestyle="--", linewidth=1.5)
+        ajf_drop_1.plot(ax=ax, color=colors[1], linestyle="--", linewidth=1.8)
     
     title_time = f" (0 to {time_horizon_cap} Days)" if time_horizon_cap is not None else ""
     ax.set_title(
         f"Cumulative incidence of 10% weight loss by {pub_strata_name}, \nwith dropout as a competing risk\n{sig_text}",
-        fontsize=12, #fontweight="bold"
+        fontsize=12.5, #fontweight="bold"
     )
-    ax.set_xlabel("Days", fontsize=11)
-    ax.set_ylabel("Cumulative incidence (accounting for dropout)", fontsize=11)
+    ax.set_xlabel("Days", fontsize=13)
+    ax.set_ylabel("Cumulative incidence (accounting for dropout)", fontsize=13)
+    ax.tick_params(axis="both", labelsize=12)
     ax.set_ylim(0, 1.05)
     
     # Regular 15-day intervals for clean table alignment
@@ -659,12 +683,12 @@ def plot_competing_risks_cif(df_cr, strata_col, strata_label, output_dir, time_h
     ax.set_xticks(xticks)
     ax.set_xlim(0, max_days)
     ax.grid(True, linestyle="--", alpha=0.6)
-    ax.legend(title=pub_strata_name, loc="upper left", fontsize=9.5, frameon=True)
+    ax.legend(title=pub_strata_name, loc="upper left", fontsize=11.5, title_fontsize=12, frameon=True)
     
     # Add Numbers-at-Risk Table: number of active participants remaining at risk
     if not plot_dropout:
         add_clean_colored_at_risk_table(ax, [g0["cr_duration"], g1["cr_duration"]], [colors[0], colors[1]], xticks)
-        fig.subplots_adjust(left=0.12, right=0.88, top=0.88, bottom=0.20)
+        fig.subplots_adjust(left=0.12, right=0.88, top=0.88, bottom=0.22)
     else:
         fig.subplots_adjust(left=0.12, right=0.88, top=0.88, bottom=0.12)
     
@@ -674,8 +698,9 @@ def plot_competing_risks_cif(df_cr, strata_col, strata_label, output_dir, time_h
     svg_path = os.path.join(output_dir, f"cif_10perc_wl{cap_str}{drop_str}_by_{file_suffix}.svg")
     png_path = os.path.join(output_dir, f"cif_10perc_wl{cap_str}{drop_str}_by_{file_suffix}.png")
     
-    fig.savefig(svg_path, format="svg", bbox_inches="tight")
-    fig.savefig(png_path, format="png", dpi=300, bbox_inches="tight")
+    plt.rcParams["svg.fonttype"] = "none"
+    fig.savefig(svg_path, format="svg", bbox_inches="tight", pad_inches=0.04, facecolor="white")
+    fig.savefig(png_path, format="png", dpi=300, bbox_inches="tight", pad_inches=0.04, facecolor="white")
         
     print(f"  - Saved Competing Risks CIF SVG: {svg_path}")
     print(f"  - Saved Competing Risks CIF PNG: {png_path}")
